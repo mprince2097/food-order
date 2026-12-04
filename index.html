@@ -1,0 +1,2054 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Naročilo hrane</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&family=Work+Sans:wght@400;500;600;700&display=swap">
+<style>
+  :root { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #FBF2E3; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<script>
+// Standalone mode: this page was built as a Claude artifact that saved data via
+// a "db" capability. Outside Claude that capability does not exist, so this shim
+// provides the same tiny interface (doc().onSnapshot / doc().set) on top of the
+// browser's localStorage. Data therefore stays on this device/browser only.
+(function () {
+  if (window.claude && window.claude.use) return;
+  var PREFIX = "narocilo-hrane:";
+  function read(path) {
+    try { var raw = localStorage.getItem(PREFIX + path); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
+  }
+  var localDb = {
+    doc: function (path) {
+      return {
+        onSnapshot: function (ok) {
+          var data = read(path);
+          setTimeout(function () { ok({ exists: !!data, data: function () { return data; } }); }, 0);
+          return function () {};
+        },
+        set: function (payload) {
+          try { localStorage.setItem(PREFIX + path, JSON.stringify(payload)); return Promise.resolve(); }
+          catch (e) { return Promise.reject(e); }
+        },
+      };
+    },
+  };
+  window.claude = { use: function (name) { return Promise.resolve(name === "db" ? localDb : null); } };
+})();
+</script>
+<script type="text/babel" data-presets="react">
+const { useState, useRef, useEffect } = React;
+
+// --- Minimal icon shims (emoji/glyphs) so the lucide-react JSX below needs
+// no changes — each shim accepts the same size/color/className/style/title
+// props the original icon components did. ---
+function Icon({ children, size = 16, color, className, style, title }) {
+  return (
+    <span
+      className={className}
+      title={title}
+      style={{ display: "inline-block", fontSize: size, lineHeight: 1, color: color || "currentColor", ...style }}
+    >
+      {children}
+    </span>
+  );
+}
+const Plus = (p) => <Icon {...p}>+</Icon>;
+const Trash2 = (p) => <Icon {...p}>🗑</Icon>;
+const Upload = (p) => <Icon {...p}>⬆</Icon>;
+const Copy = (p) => <Icon {...p}>📄</Icon>;
+const Truck = (p) => <Icon {...p}>🚚</Icon>;
+const Users = (p) => <Icon {...p}>👥</Icon>;
+const Pizza = (p) => <Icon {...p}>🍕</Icon>;
+const Check = (p) => <Icon {...p}>✓</Icon>;
+const Loader2 = (p) => <Icon {...p}>⏳</Icon>;
+const ClipboardPaste = (p) => <Icon {...p}>📝</Icon>;
+const AlertTriangle = (p) => <Icon {...p}>⚠</Icon>;
+const ClipboardList = (p) => <Icon {...p}>📋</Icon>;
+const ChevronDown = (p) => <Icon {...p}>▾</Icon>;
+const ChevronRight = (p) => <Icon {...p}>▸</Icon>;
+
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+
+const fmtEUR = (v) =>
+  new Intl.NumberFormat("sl-SI", { style: "currency", currency: "EUR" }).format(
+    Number.isFinite(v) ? v : 0
+  );
+
+const parseNum = (s) => {
+  if (typeof s === "number") return s;
+  const cleaned = String(s || "").replace(/[^\d,.-]/g, "").replace(",", ".");
+  const n = parseFloat(cleaned);
+  return Number.isFinite(n) ? n : 0;
+};
+
+// Round up to the nearest 5 cents (e.g. 5.36 -> 5.40), used for final
+// per-person amounts so they're easy to collect in cash.
+const roundUp5c = (v) => Math.ceil(v * 20 - 1e-9) / 20;
+
+// Recognized noise lines that Wolt/menu copy-pastes include but aren't dishes:
+// discount badges, countdown timers, "Priljubljeno"/"Novo" tags, dietary-option
+// prompts ("Želiš ...?: ..."), disclaimer lines, and stray quantity digits.
+const NOISE_LINE_RE = [
+  /^\d{1,3}\s*%\s*POPUST/i,
+  /^Konč(a|uje)\s+se/i,
+  /\?:/,
+  /^Priljubljeno$/i,
+  /^Novo$/i,
+  /^\*/,
+  /^\d+$/,
+];
+const isNoiseLine = (line) => NOISE_LINE_RE.some((re) => re.test(line));
+
+// Common single-word Slovenian menu section names. A single ALL-CAPS word is
+// only treated as a header if it's in this list — so a genuine single-word
+// ALL-CAPS dish name (e.g. "BBQ") is never mistaken for one. Multi-word ALL
+// CAPS lines (e.g. "ZELENJAVNE PIZZE") don't need the list — see below.
+const KNOWN_CATEGORY_WORDS = new Set([
+  "JUHE", "SUPE", "PREDJEDI", "ZAČETKI", "SOLATE", "DODATKI", "PRILOGE", "SLADICE",
+  "SLAŠČICE", "PIJAČE", "NAPITKI", "ALKOHOL", "VINA", "PIVA", "RACA", "RIBE",
+  "TESTENINE", "KOSILA", "ZAJTRKI", "MALICE", "PICE", "SPECIALITETE", "MENIJI",
+  "KAVA", "ČAJI", "PRIGRIZKI", "SENDVIČI", "BURGERJI", "MESO", "ZELENJAVA",
+  "ENOLONČNICE",
+]);
+
+// A menu section header — either a multi-word ALL-CAPS line (e.g. "ZELENJAVNE
+// PIZZE" or "RIŽ IN REZANCI"), or a single ALL-CAPS word from the known list
+// above (e.g. "JUHE", "RACA", "DODATKI").
+const isCategoryHeader = (line) => {
+  const t = line.trim();
+  if (t.length < 3 || t !== t.toUpperCase() || !/[A-ZČŠŽ]{2,}/.test(t)) return false;
+  return /\s/.test(t) ? t.length >= 6 : KNOWN_CATEGORY_WORDS.has(t);
+};
+
+// A numbered menu item, e.g. "10. Kislo-pekoča juha", "1A. Mali zavitki",
+// "W1. Mapo Tofu", "S10. Northeast style cold dish" — common on restaurant
+// menus that reference dishes by code. Seeing one of these always means a
+// new dish is starting, which is the strongest signal we have — stronger
+// even than "no price seen yet" — so it's used below to recover from a
+// single-word ALL-CAPS section header (e.g. "JUHE", "RACA", "SOLATE") that
+// isCategoryHeader can't safely strip on its own without risking a real
+// single-word dish name like "BBQ".
+const NUMBERED_ITEM_RE = /^[A-Za-z]{0,2}\d{1,4}[A-Za-z]{0,2}\.\s+\S/;
+
+// Pulls the leading code off a numbered dish name (e.g. "1A." -> prefix "",
+// num 1, suffix "A"; "W7." -> prefix "W", num 7, suffix "") so items can be
+// put back in ascending numeric order instead of plain alphabetical order.
+const ITEM_CODE_RE = /^([A-Za-z]{0,2})(\d{1,4})([A-Za-z]{0,2})\./;
+const parseItemCode = (name) => {
+  const m = (name || "").match(ITEM_CODE_RE);
+  if (!m) return null;
+  return { prefix: m[1].toUpperCase(), num: parseInt(m[2], 10), suffix: m[3].toUpperCase() };
+};
+
+// Handles both "Ime jedi ..... 6,50 €" on one line, AND the more common
+// copy-paste shape where name, description and price are on separate
+// lines. When an item has a discount, Wolt lists the sale price first and
+// the crossed-out original price right after — the sale price is kept as
+// the item's price, and the item is flagged as onSale (with the original
+// price recorded) so it can be surfaced first when ordering.
+function parseMenuText(text) {
+  const rawLines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = rawLines.filter((l) => !isNoiseLine(l) && !isCategoryHeader(l));
+
+  const items = [];
+  const priceOnlyRe = /^(\d{1,3}(?:[.,]\d{1,2}))\s*(?:€|eur)?$/i;
+  const trailingPriceRe = /(\d{1,3}(?:[.,]\d{1,2}))\s*(?:€|eur)?\s*$/i;
+
+  let pendingName = null;
+  let linesSincePending = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const onlyMatch = line.match(priceOnlyRe);
+    if (onlyMatch) {
+      if (pendingName) {
+        const price = parseNum(onlyMatch[1]);
+        let onSale = false;
+        let originalPrice = null;
+        const next = lines[i + 1];
+        const nextMatch = next && next.match(priceOnlyRe);
+        if (nextMatch) {
+          onSale = true;
+          originalPrice = parseNum(nextMatch[1]);
+          i += 1; // consume the crossed-out original-price line too
+        }
+        items.push({ id: uid(), name: pendingName, price, onSale, originalPrice });
+      }
+      pendingName = null;
+      linesSincePending = 0;
+      continue;
+    }
+
+    const trailMatch = line.match(trailingPriceRe);
+    if (trailMatch) {
+      let name = line.slice(0, trailMatch.index).trim();
+      name = name.replace(/[.\-–_\s]+$/, "").replace(/\s{2,}/g, " ").trim();
+      if (!name) name = pendingName;
+      if (name) items.push({ id: uid(), name, price: parseNum(trailMatch[1]), onSale: false, originalPrice: null });
+      pendingName = null;
+      linesSincePending = 0;
+      continue;
+    }
+
+    // Plain text line, no price: candidate name if none pending, otherwise
+    // treated as a description line for the current pending name (ignored)
+    // — unless it's clearly a numbered item ("12. Dish"), in which case
+    // whatever was pending (often a stray section header) wasn't a real
+    // dish, so it's dropped in favor of this one.
+    if (!pendingName || NUMBERED_ITEM_RE.test(line)) {
+      pendingName = line;
+      linesSincePending = 0;
+    } else {
+      linesSincePending += 1;
+      // give up on a stuck pending name after a few lines with no price
+      if (linesSincePending > 4) {
+        pendingName = line;
+        linesSincePending = 0;
+      }
+    }
+  }
+  return items;
+}
+
+const TESSERACT_SRC = "https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.0.4/tesseract.min.js";
+let tesseractPromise = null;
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractPromise) return tesseractPromise;
+  tesseractPromise = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = TESSERACT_SRC;
+    s.async = true;
+    s.onload = () => (window.Tesseract ? resolve(window.Tesseract) : reject(new Error("Tesseract ni na voljo po nalaganju.")));
+    s.onerror = () => reject(new Error("Skripta se ni naložila (omrežje/CDN blokiran)."));
+    document.head.appendChild(s);
+  });
+  return tesseractPromise;
+}
+
+function WoltTab() {
+  const [menuItems, setMenuItems] = useState([
+    { id: uid(), name: "Margherita", price: 7.5, onSale: false, originalPrice: null },
+    { id: uid(), name: "Šunka in gobe", price: 8.9, onSale: false, originalPrice: null },
+  ]);
+  const [groups, setGroups] = useState([
+    { id: uid(), namesRaw: "", lines: [] },
+  ]);
+  const [deliveryFee, setDeliveryFee] = useState(0);
+
+  const [pasteText, setPasteText] = useState("");
+  const [showImport, setShowImport] = useState(false);
+  const [ocrStatus, setOcrStatus] = useState("idle"); // idle|loading|error
+  const [ocrError, setOcrError] = useState("");
+  const [copyOk, setCopyOk] = useState(false);
+  const [copyFallback, setCopyFallback] = useState(null); // text to show for manual copy if auto-copy fails
+  const [paid, setPaid] = useState({}); // key `${groupId}::${name}` -> bool
+  const paidKey = (groupId, name) => `${groupId}::${name}`;
+  const togglePaid = (key) => setPaid((p) => ({ ...p, [key]: !p[key] }));
+  const [parseMsg, setParseMsg] = useState(null); // {count} or {error:true}
+  const fileInputRef = useRef(null);
+
+  // ---- persistence (db capability) ----
+  // Keeps this exact document's data ("state/order") in a real, permanent
+  // store, so opening this same artifact link later — from any
+  // conversation, any day — shows what was last saved here instead of a
+  // blank form.
+  const DB_PATH = "state/order";
+  const [dbStatus, setDbStatus] = useState("connecting"); // connecting | synced | offline
+  const [hydrated, setHydrated] = useState(false);
+  const dbRef = useRef(null);
+  const lastSyncedRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsub = null;
+    (async () => {
+      const claudeApi = window.claude;
+      if (!claudeApi || !claudeApi.use) {
+        setDbStatus("offline");
+        setHydrated(true);
+        return;
+      }
+      let db = null;
+      try {
+        db = await claudeApi.use("db");
+      } catch {
+        db = null;
+      }
+      if (cancelled) return;
+      if (!db) {
+        setDbStatus("offline");
+        setHydrated(true);
+        return;
+      }
+      dbRef.current = db;
+      const ref = db.doc(DB_PATH);
+      unsub = ref.onSnapshot(
+        (snap) => {
+          if (cancelled) return;
+          if (snap.exists) {
+            const data = snap.data() || {};
+            const json = JSON.stringify(data);
+            if (json !== lastSyncedRef.current) {
+              lastSyncedRef.current = json;
+              if (Array.isArray(data.menuItems)) setMenuItems(data.menuItems);
+              if (Array.isArray(data.groups)) setGroups(data.groups);
+              if (typeof data.deliveryFee !== "undefined") setDeliveryFee(data.deliveryFee);
+              if (data.paid && typeof data.paid === "object") setPaid(data.paid);
+            }
+          }
+          setDbStatus("synced");
+          setHydrated(true);
+        },
+        () => {
+          setDbStatus("offline");
+          setHydrated(true);
+        }
+      );
+    })();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated || !dbRef.current) return;
+    const payload = { menuItems, groups, deliveryFee: parseNum(deliveryFee), paid };
+    const json = JSON.stringify(payload);
+    if (json === lastSyncedRef.current) return;
+    const t = setTimeout(() => {
+      lastSyncedRef.current = json;
+      dbRef.current.doc(DB_PATH).set(payload).catch(() => setDbStatus("offline"));
+    }, 700);
+    return () => clearTimeout(t);
+  }, [menuItems, groups, deliveryFee, paid, hydrated]);
+
+  // ---- menu ----
+  const addMenuItem = () =>
+    setMenuItems((m) => [...m, { id: uid(), name: "", price: 0, onSale: false, originalPrice: null }]);
+  const updateMenuItem = (id, patch) =>
+    setMenuItems((m) => m.map((it) => (it.id === id ? { ...it, ...patch } : it)));
+  const removeMenuItem = (id) => setMenuItems((m) => m.filter((it) => it.id !== id));
+  const [confirmClearMenu, setConfirmClearMenu] = useState(false);
+  const [menuCollapsed, setMenuCollapsed] = useState(false);
+  const clearMenu = () => {
+    if (menuItems.length === 0) return;
+    if (!confirmClearMenu) {
+      setConfirmClearMenu(true);
+      setTimeout(() => setConfirmClearMenu(false), 3000);
+      return;
+    }
+    setMenuItems([]);
+    setConfirmClearMenu(false);
+  };
+
+  const runParse = () => {
+    const items = parseMenuText(pasteText);
+    if (items.length) {
+      setMenuItems((m) => [...m, ...items]);
+      setParseMsg({ count: items.length });
+    } else {
+      setParseMsg({ count: 0 });
+    }
+    setTimeout(() => setParseMsg(null), 5000);
+  };
+
+  const handleFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setOcrStatus("loading");
+    setOcrError("");
+    try {
+      const Tesseract = await loadTesseract();
+      const dataUrl = await new Promise((res, rej) => {
+        const r = new FileReader();
+        r.onload = () => res(r.result);
+        r.onerror = rej;
+        r.readAsDataURL(file);
+      });
+      const { data } = await Tesseract.recognize(dataUrl, "eng");
+      setPasteText((prev) => (prev ? prev + "\n" + data.text : data.text));
+      setOcrStatus("idle");
+    } catch (err) {
+      setOcrStatus("error");
+      setOcrError(
+        (err && err.message ? err.message : "Prepoznavanje besedila ni uspelo.") +
+          " Meni lahko vseeno prilepiš ročno spodaj."
+      );
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  // ---- groups ----
+  const parseNames = (raw) => raw.split(",").map((s) => s.trim()).filter(Boolean);
+
+  const addGroup = () => setGroups((g) => [...g, { id: uid(), namesRaw: "", lines: [] }]);
+  const [confirmClearGroups, setConfirmClearGroups] = useState(false);
+  const clearGroups = () => {
+    const hasContent = groups.some((g) => g.namesRaw.trim() || g.lines.length);
+    if (!hasContent) return;
+    if (!confirmClearGroups) {
+      setConfirmClearGroups(true);
+      setTimeout(() => setConfirmClearGroups(false), 3000);
+      return;
+    }
+    setGroups([{ id: uid(), namesRaw: "", lines: [] }]);
+    setConfirmClearGroups(false);
+  };
+  const removeGroup = (id) => setGroups((g) => g.filter((x) => x.id !== id));
+  const copyGroup = (id) =>
+    setGroups((gs) => {
+      const idx = gs.findIndex((g) => g.id === id);
+      if (idx === -1) return gs;
+      const src = gs[idx];
+      const copy = { id: uid(), namesRaw: src.namesRaw, lines: src.lines.map((l) => ({ ...l, id: uid() })) };
+      const next = [...gs];
+      next.splice(idx + 1, 0, copy);
+      return next;
+    });
+  const updateGroupNames = (id, namesRaw) =>
+    setGroups((g) => g.map((x) => (x.id === id ? { ...x, namesRaw } : x)));
+
+  const addLine = (groupId, line) =>
+    setGroups((g) =>
+      g.map((x) => (x.id === groupId ? { ...x, lines: [...x.lines, { id: uid(), ...line }] } : x))
+    );
+  const removeLine = (groupId, lineId) =>
+    setGroups((g) =>
+      g.map((x) => (x.id === groupId ? { ...x, lines: x.lines.filter((l) => l.id !== lineId) } : x))
+    );
+
+  // ---- totals ----
+  // subtotal: total price of everything the group ordered
+  // units: "how many pizzas" the group ordered — sum of each line's qty
+  //   (fraction for menu-based lines, editable count for custom lines) —
+  //   used only to weigh delivery between groups.
+  const names = (group) => parseNames(group.namesRaw);
+  const size = (group) => names(group).length;
+  const subtotal = (group) => group.lines.reduce((s, l) => s + parseNum(l.price), 0);
+  const units = (group) => group.lines.reduce((s, l) => s + (parseNum(l.qty) || 0), 0);
+
+  // Discounted dishes first, then — for dishes with a menu code like "10."
+  // or "W1." — in ascending numeric order (so "2." comes before "10.",
+  // unlike plain alphabetical sorting). Dishes with no code keep their
+  // original relative order at the end.
+  const sortedMenuItems = [...menuItems].sort((a, b) => {
+    const saleDiff = (b.onSale ? 1 : 0) - (a.onSale ? 1 : 0);
+    if (saleDiff !== 0) return saleDiff;
+    const ca = parseItemCode(a.name);
+    const cb = parseItemCode(b.name);
+    if (ca && cb) {
+      if (ca.prefix !== cb.prefix) return ca.prefix < cb.prefix ? -1 : 1;
+      if (ca.num !== cb.num) return ca.num - cb.num;
+      return ca.suffix < cb.suffix ? -1 : ca.suffix > cb.suffix ? 1 : 0;
+    }
+    if (ca && !cb) return -1;
+    if (!ca && cb) return 1;
+    return 0; // Array.sort is stable — ties keep their original order
+  });
+
+  const activeGroups = groups.filter((g) => size(g) > 0);
+  const foodTotal = activeGroups.reduce((s, g) => s + subtotal(g), 0);
+  const totalUnits = activeGroups.reduce((s, g) => s + units(g), 0);
+  const fee = parseNum(deliveryFee);
+
+  // delivery split, step 1: across groups, weighted by pizza units
+  // (falls back to an equal split between groups if no units are known)
+  const groupDeliveryShares = (() => {
+    if (!activeGroups.length) return {};
+    const raw =
+      totalUnits > 0
+        ? activeGroups.map((g) => (units(g) / totalUnits) * fee)
+        : activeGroups.map(() => fee / activeGroups.length);
+    const rounded = raw.map((v) => Math.round(v * 100) / 100);
+    const diff = Math.round((fee - rounded.reduce((a, b) => a + b, 0)) * 100) / 100;
+    if (rounded.length) rounded[rounded.length - 1] += diff;
+    const out = {};
+    activeGroups.forEach((g, i) => (out[g.id] = rounded[i]));
+    return out;
+  })();
+
+  const grandTotal = foodTotal + fee;
+
+  const allPersonKeys = activeGroups.flatMap((g) => names(g).map((name) => paidKey(g.id, name)));
+  const paidCount = allPersonKeys.filter((k) => paid[k]).length;
+
+  // Consolidated list of what actually needs to be ordered: quantities of
+  // the same dish across different groups are added together (menu-based
+  // lines are matched by the underlying dish, custom lines by their name).
+  const orderList = (() => {
+    const map = new Map();
+    groups.forEach((g) => {
+      g.lines.forEach((l) => {
+        const key = l.menuItemId ? `m:${l.menuItemId}` : `c:${(l.itemName || l.label).trim().toLowerCase()}`;
+        const name = l.itemName || l.label;
+        const prev = map.get(key) || { name, qty: 0, price: 0 };
+        prev.qty += parseNum(l.qty) || 0;
+        prev.price += parseNum(l.price) || 0;
+        map.set(key, prev);
+      });
+    });
+    return Array.from(map.values()).sort((a, b) => b.qty - a.qty);
+  })();
+  const fmtQty = (q) => (Math.round(q * 100) / 100 % 1 === 0 ? q.toFixed(0) : (Math.round(q * 100) / 100).toString().replace(".", ","));
+
+  const buildSummaryText = () => {
+    const blocks = activeGroups.map((g) => {
+      const n = names(g);
+      const sub = subtotal(g);
+      const share = groupDeliveryShares[g.id] || 0;
+      const ppFood = sub / n.length;
+      const ppDelivery = share / n.length;
+      const items = g.lines.map((l) => l.label).join(", ");
+      const header = items ? `${n.join(", ")} — ${items}` : n.join(", ");
+      const rows = n.map((name) => `  ${name}: ${fmtEUR(roundUp5c(ppFood + ppDelivery))}`);
+      return [header, ...rows].join("\n");
+    });
+    return blocks.join("\n\n");
+  };
+
+  const copySummary = async () => {
+    const text = buildSummaryText();
+    // Primary: async Clipboard API (needs a secure context + permission)
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        setCopyOk(true);
+        setCopyFallback(null);
+        setTimeout(() => setCopyOk(false), 1800);
+        return;
+      }
+      throw new Error("Clipboard API ni na voljo");
+    } catch {
+      // Fallback: legacy execCommand via a temporary textarea
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          setCopyOk(true);
+          setCopyFallback(null);
+          setTimeout(() => setCopyOk(false), 1800);
+          return;
+        }
+        throw new Error("execCommand ni uspel");
+      } catch {
+        // Last resort: show the text so the person can select & copy manually
+        setCopyFallback(text);
+      }
+    }
+  };
+
+  return (
+    <div
+      style={{
+        minHeight: "100%",
+        background: "#FBF2E3",
+        color: "#2B2420",
+        fontFamily: "'Work Sans', system-ui, sans-serif",
+        padding: "28px 16px 60px",
+      }}
+    >
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Baloo+2:wght@600;700;800&family=Work+Sans:wght@400;500;600;700&display=swap');
+        .card { background:#FFFCF5; border:1px solid #EADFC7; border-radius:16px; box-shadow: 0 1px 2px rgba(43,36,32,0.04); }
+        input[type=text], input[type=number] {
+          font-family:'Work Sans',sans-serif; background:#fff; border:1px solid #E3D6B8; border-radius:9px;
+          padding:8px 10px; font-size:14px; color:#2B2420; outline:none; width:100%;
+        }
+        input:focus { border-color:#C1442B; box-shadow: 0 0 0 3px rgba(193,68,43,0.12); }
+        button { font-family:'Work Sans',sans-serif; cursor:pointer; }
+        select { font-family:'Work Sans',sans-serif; background:#fff; color:#2B2420; border:1px solid #E3D6B8; border-radius:9px; padding:8px 10px; font-size:14px; }
+        select option { background:#fff; color:#2B2420; }
+        select { max-width:100%; text-overflow:ellipsis; }
+        textarea { color:#2B2420; }
+        table { border-collapse:collapse; width:100%; }
+        @keyframes spin { from { transform: rotate(0deg);} to { transform: rotate(360deg);} }
+        .spin { animation: spin 1s linear infinite; }
+        th { text-align:left; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:#8A7A5F; font-weight:600; padding:6px 8px; }
+        td { padding:6px 8px; vertical-align:middle; }
+      `}</style>
+
+      <div style={{ maxWidth: 880, margin: "0 auto" }}>
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}>
+          <div
+            style={{
+              width: 44, height: 44, borderRadius: 12, background: "#C1442B",
+              display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+            }}
+          >
+            <Pizza size={24} color="#FBF2E3" />
+          </div>
+          <div>
+            <h1 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 26, fontWeight: 800, margin: 0, color: "#2B2420" }}>
+              Delitev stroškov naročila
+            </h1>
+            <p style={{ margin: "2px 0 0", fontSize: 13.5, color: "#8A7A5F" }}>
+              Vnesi meni, dodaj skupine z imeni in njihove pice — dostava se porazdeli med skupinami glede na št. pic,
+              nato enakomerno med osebe.
+            </p>
+            <p style={{ margin: "4px 0 0", fontSize: 11.5, fontWeight: 600 }}>
+              {dbStatus === "connecting" && <span style={{ color: "#8A7A5F" }}>⏳ Preverjam shrambo …</span>}
+              {dbStatus === "synced" && <span style={{ color: "#4C7A52" }}>💾 Podatki se samodejno shranjujejo v tem brskalniku</span>}
+              {dbStatus === "offline" && (
+                <span style={{ color: "#B0503A" }}>⚠ Shranjevanje trenutno ni na voljo — spremembe se ne bodo ohranile</span>
+              )}
+            </p>
+          </div>
+        </div>
+
+        {/* MENU */}
+        <section className="card" style={{ padding: 18, marginTop: 20 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+            <button
+              onClick={() => setMenuCollapsed((c) => !c)}
+              style={{
+                display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", padding: 0,
+              }}
+            >
+              {menuCollapsed ? <ChevronRight size={18} color="#8A7A5F" /> : <ChevronDown size={18} color="#8A7A5F" />}
+              <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 }}>Meni dneva</h2>
+              {menuCollapsed && menuItems.length > 0 && (
+                <span style={{ fontSize: 12.5, color: "#8A7A5F", fontWeight: 500 }}>
+                  ({menuItems.length} {menuItems.length === 1 ? "jed" : "jedi"})
+                </span>
+              )}
+            </button>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                onClick={clearMenu}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6,
+                  background: confirmClearMenu ? "#F3D6C8" : "none",
+                  border: confirmClearMenu ? "1px solid #C1442B" : "1px solid #E3D6B8",
+                  borderRadius: 9, padding: "7px 12px", fontSize: 13, fontWeight: 600,
+                  color: confirmClearMenu ? "#C1442B" : "#9A7B4A",
+                }}
+              >
+                <Trash2 size={14} /> {confirmClearMenu ? "Res počisti?" : "Počisti meni"}
+              </button>
+              <button
+                onClick={() => setShowImport((s) => !s)}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6, background: "#F3E8D2", border: "1px solid #E3D6B8",
+                  borderRadius: 9, padding: "7px 12px", fontSize: 13, fontWeight: 600, color: "#6B5B3E",
+                }}
+              >
+                <Upload size={14} /> Uvozi meni
+              </button>
+            </div>
+          </div>
+
+          {!menuCollapsed && showImport && (
+            <div style={{ background: "#FBF6EA", border: "1px dashed #E3D6B8", borderRadius: 12, padding: 14, marginBottom: 14 }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
+                <label
+                  style={{
+                    display: "flex", alignItems: "center", gap: 6, background: "#2B2420", color: "#FBF2E3",
+                    borderRadius: 9, padding: "8px 12px", fontSize: 13, fontWeight: 600,
+                  }}
+                >
+                  {ocrStatus === "loading" ? <Loader2 size={14} className="spin" /> : <Upload size={14} />}
+                  {ocrStatus === "loading" ? "Berem sliko…" : "Naloži posnetek zaslona"}
+                  <input ref={fileInputRef} type="file" accept="image/*" onChange={handleFile} style={{ display: "none" }} />
+                </label>
+                <button
+                  onClick={runParse}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 6, background: "#C1442B", color: "#fff",
+                    border: "none", borderRadius: 9, padding: "8px 12px", fontSize: 13, fontWeight: 600,
+                  }}
+                >
+                  <ClipboardPaste size={14} /> Razčleni besedilo v meni
+                </button>
+              </div>
+              {parseMsg && (
+                <div
+                  style={{
+                    display: "flex", gap: 8, alignItems: "flex-start", fontSize: 12.5, marginBottom: 8,
+                    color: parseMsg.count > 0 ? "#3F6B44" : "#9A3B22",
+                  }}
+                >
+                  {parseMsg.count > 0 ? <Check size={15} style={{ flexShrink: 0, marginTop: 1 }} /> : <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />}
+                  <span>
+                    {parseMsg.count > 0
+                      ? `Dodanih ${parseMsg.count} jedi v meni spodaj — preveri imena in cene.`
+                      : "Nobene jedi ni bilo mogoče prepoznati. Vsaka jed potrebuje ceno na svoji vrstici (npr. \"7,50 €\") ali na koncu vrstice z imenom."}
+                  </span>
+                </div>
+              )}
+              {ocrStatus === "error" && (
+                <div style={{ display: "flex", gap: 8, alignItems: "flex-start", color: "#9A3B22", fontSize: 12.5, marginBottom: 8 }}>
+                  <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{ocrError}</span>
+                </div>
+              )}
+              <textarea
+                value={pasteText}
+                onChange={(e) => setPasteText(e.target.value)}
+                placeholder={"Sem se prilepi rezultat prepoznavanja ali meni s strani, npr.:\nMargherita 7,50 €\nŠunka in gobe 8,90 €"}
+                rows={5}
+                style={{
+                  width: "100%", fontFamily: "'Work Sans',sans-serif", fontSize: 13, border: "1px solid #E3D6B8",
+                  borderRadius: 9, padding: 10, resize: "vertical", background: "#fff",
+                }}
+              />
+              <p style={{ fontSize: 11.5, color: "#8A7A5F", margin: "6px 0 0" }}>
+                Deluje z besedilom, kopiranim neposredno iz Wolt strani (ime, sestavine, cena na ločenih vrsticah) —
+                pri akcijskih cenah se uporabi znižana cena. Prepoznavanje besedila (OCR) iz slike ni 100% zanesljivo za
+                slovenske črke — po uvozu vseeno preveri imena/cene spodaj v tabeli.
+              </p>
+            </div>
+          )}
+
+          {!menuCollapsed && (
+            <>
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: "46%" }}>Jed</th>
+                    <th>Cena (€)</th>
+                    <th style={{ width: 70, textAlign: "center" }}>Akcija</th>
+                    <th style={{ width: 90 }}>Prej (€)</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedMenuItems.map((it) => (
+                    <tr key={it.id} style={it.onSale ? { background: "#FCEFE1" } : undefined}>
+                      <td>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {it.onSale && <span title="Akcija">🔥</span>}
+                          <input
+                            type="text"
+                            value={it.name}
+                            onChange={(e) => updateMenuItem(it.id, { name: e.target.value })}
+                            placeholder="npr. Quattro Stagioni"
+                          />
+                        </div>
+                      </td>
+                      <td style={{ width: 120 }}>
+                        <input
+                          type="number"
+                          step="0.10"
+                          value={it.price}
+                          onChange={(e) => updateMenuItem(it.id, { price: parseNum(e.target.value) })}
+                        />
+                      </td>
+                      <td style={{ width: 70, textAlign: "center" }}>
+                        <input
+                          type="checkbox"
+                          checked={!!it.onSale}
+                          onChange={(e) => updateMenuItem(it.id, { onSale: e.target.checked })}
+                          style={{ width: 16, height: 16, cursor: "pointer" }}
+                        />
+                      </td>
+                      <td style={{ width: 90 }}>
+                        {it.onSale ? (
+                          <input
+                            type="number"
+                            step="0.10"
+                            value={it.originalPrice ?? ""}
+                            onChange={(e) => updateMenuItem(it.id, { originalPrice: parseNum(e.target.value) })}
+                            placeholder="cena prej"
+                          />
+                        ) : (
+                          <span style={{ color: "#C9B98C" }}>—</span>
+                        )}
+                      </td>
+                      <td style={{ width: 36 }}>
+                        <button onClick={() => removeMenuItem(it.id)} style={{ background: "none", border: "none", color: "#B0503A" }}>
+                          <Trash2 size={16} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <button
+                onClick={addMenuItem}
+                style={{
+                  display: "flex", alignItems: "center", gap: 6, background: "none", border: "1px dashed #C9B98C",
+                  borderRadius: 9, padding: "7px 12px", fontSize: 13, fontWeight: 600, color: "#8A7A5F", marginTop: 8,
+                }}
+              >
+                <Plus size={14} /> Dodaj jed
+              </button>
+            </>
+          )}
+        </section>
+
+        {/* GROUPS */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+            <Users size={18} color="#C1442B" />
+            <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 }}>Skupine in naročila</h2>
+            <button
+              onClick={clearGroups}
+              style={{
+                display: "flex", alignItems: "center", gap: 6,
+                background: confirmClearGroups ? "#F3D6C8" : "none",
+                border: confirmClearGroups ? "1px solid #C1442B" : "1px solid #E3D6B8",
+                borderRadius: 9, padding: "6px 11px", fontSize: 12.5, fontWeight: 600,
+                color: confirmClearGroups ? "#C1442B" : "#9A7B4A",
+                marginLeft: "auto",
+              }}
+            >
+              <Trash2 size={13} /> {confirmClearGroups ? "Res počisti?" : "Počisti naročila"}
+            </button>
+          </div>
+          <p style={{ fontSize: 12.5, color: "#8A7A5F", margin: "0 0 14px" }}>
+            Vnesi imena osebe, ločena z vejico (npr. "Miha, Ana, Jan"), določi pice za skupino — strošek se znotraj
+            skupine razdeli enakomerno.
+          </p>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {groups.map((group) => (
+              <GroupRow
+                key={group.id}
+                group={group}
+                menuItems={sortedMenuItems}
+                names={names(group)}
+                onNamesChange={(namesRaw) => updateGroupNames(group.id, namesRaw)}
+                onRemove={() => removeGroup(group.id)}
+                onCopy={() => copyGroup(group.id)}
+                onAddLine={(line) => addLine(group.id, line)}
+                onRemoveLine={(lineId) => removeLine(group.id, lineId)}
+                subtotal={subtotal(group)}
+                units={units(group)}
+              />
+            ))}
+          </div>
+
+          <button
+            onClick={addGroup}
+            style={{
+              display: "flex", alignItems: "center", gap: 6, background: "#C1442B", color: "#fff", border: "none",
+              borderRadius: 9, padding: "9px 14px", fontSize: 13.5, fontWeight: 700, marginTop: 14,
+            }}
+          >
+            <Plus size={15} /> Dodaj skupino
+          </button>
+        </section>
+
+        {/* DELIVERY */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+            <Truck size={18} color="#C1442B" />
+            <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 }}>Strošek dostave</h2>
+          </div>
+          <div style={{ width: 160, marginBottom: 10 }}>
+            <label style={{ fontSize: 12, color: "#8A7A5F", fontWeight: 600 }}>Znesek dostave (€)</label>
+            <input type="number" step="0.10" value={deliveryFee} onChange={(e) => setDeliveryFee(e.target.value)} />
+          </div>
+          <p style={{ fontSize: 12, color: "#8A7A5F", margin: 0 }}>
+            Dostava se najprej razdeli med skupine glede na število naročenih pic
+            {totalUnits > 0 ? ` (skupaj ${totalUnits % 1 === 0 ? totalUnits : totalUnits.toFixed(2)} pic)` : ""}, nato
+            enakomerno med osebe znotraj vsake skupine.
+          </p>
+        </section>
+
+        {/* ORDER LIST */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <ClipboardList size={18} color="#C1442B" />
+            <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 }}>Za naročiti</h2>
+          </div>
+          <p style={{ fontSize: 12.5, color: "#8A7A5F", margin: "0 0 12px" }}>
+            Skupne količine vseh jedi iz vseh skupin — to naroči pri restavraciji.
+          </p>
+          {orderList.length === 0 ? (
+            <p style={{ fontSize: 13, color: "#8A7A5F", margin: 0 }}>
+              Ko skupinam dodaš pice, se tu izpiše skupni seznam za naročilo.
+            </p>
+          ) : (
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: "55%" }}>Jed</th>
+                  <th>Količina</th>
+                  <th>Cena</th>
+                </tr>
+              </thead>
+              <tbody>
+                {orderList.map((it) => (
+                  <tr key={it.name}>
+                    <td style={{ fontWeight: 600 }}>{it.name}</td>
+                    <td>{fmtQty(it.qty)}x</td>
+                    <td>{fmtEUR(it.price)}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr style={{ borderTop: "2px solid #EADFC7" }}>
+                  <td style={{ fontWeight: 800 }}>Skupaj</td>
+                  <td style={{ fontWeight: 800 }}>{fmtQty(orderList.reduce((t, it) => t + it.qty, 0))}x</td>
+                  <td style={{ fontWeight: 800 }}>{fmtEUR(orderList.reduce((t, it) => t + it.price, 0))}</td>
+                </tr>
+              </tfoot>
+            </table>
+          )}
+        </section>
+
+        {/* SUMMARY */}
+        <section
+          className="card"
+          style={{ padding: 18, marginTop: 18, background: "#2B2420", borderColor: "#2B2420" }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0, color: "#FBF2E3" }}>
+                Povzetek
+              </h2>
+              {allPersonKeys.length > 0 && (
+                <span style={{ fontSize: 12, color: paidCount === allPersonKeys.length ? "#8FB893" : "#B7A98A" }}>
+                  plačano {paidCount}/{allPersonKeys.length}
+                </span>
+              )}
+            </div>
+            <button
+              onClick={copySummary}
+              style={{
+                display: "flex", alignItems: "center", gap: 6, background: copyOk ? "#4C7A52" : "#3E362E",
+                color: "#FBF2E3", border: "1px solid #55493A", borderRadius: 9, padding: "7px 12px",
+                fontSize: 12.5, fontWeight: 600,
+              }}
+            >
+              {copyOk ? <Check size={14} /> : <Copy size={14} />}
+              {copyOk ? "Kopirano" : "Kopiraj povzetek"}
+            </button>
+          </div>
+
+          <table>
+            <thead>
+              <tr>
+                <th style={{ color: "#B7A98A" }}>Oseba</th>
+                <th style={{ color: "#B7A98A" }}>Skupaj</th>
+                <th style={{ color: "#B7A98A", textAlign: "center" }}>Plačano</th>
+              </tr>
+            </thead>
+            <tbody>
+              {activeGroups.length === 0 && (
+                <tr>
+                  <td colSpan={3} style={{ color: "#8A7A5F", fontSize: 13, padding: "10px 8px" }}>
+                    Dodaj skupine zgoraj, da se izračuna povzetek.
+                  </td>
+                </tr>
+              )}
+              {activeGroups.map((g) => {
+                const n = names(g);
+                const sub = subtotal(g);
+                const share = groupDeliveryShares[g.id] || 0;
+                const ppFood = sub / n.length;
+                const ppDelivery = share / n.length;
+                const items = g.lines.map((l) => l.label).join(", ");
+                return (
+                  <React.Fragment key={g.id}>
+                    <tr style={{ borderTop: "1px solid #3E362E" }}>
+                      <td colSpan={3} style={{ paddingTop: 12, paddingBottom: 2 }}>
+                        <div style={{ color: "#B7A98A", fontSize: 11.5, fontWeight: 600, letterSpacing: ".03em", textTransform: "uppercase" }}>
+                          {n.join(", ")}
+                        </div>
+                        {items && <div style={{ color: "#8A7A5F", fontSize: 12, marginTop: 2 }}>{items}</div>}
+                      </td>
+                    </tr>
+                    {n.map((name) => {
+                      const key = paidKey(g.id, name);
+                      const isPaid = !!paid[key];
+                      return (
+                        <tr key={name}>
+                          <td style={{ color: isPaid ? "#7A9E7E" : "#FBF2E3", fontWeight: 600, textDecoration: isPaid ? "line-through" : "none" }}>
+                            {name}
+                          </td>
+                          <td style={{ color: isPaid ? "#8FB893" : "#F2B79A", fontWeight: 700 }}>
+                            {fmtEUR(roundUp5c(ppFood + ppDelivery))}
+                          </td>
+                          <td style={{ textAlign: "center" }}>
+                            <input
+                              type="checkbox"
+                              checked={isPaid}
+                              onChange={() => togglePaid(key)}
+                              style={{ width: 18, height: 18, accentColor: "#4C7A52", cursor: "pointer" }}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+
+          <div style={{ borderTop: "1px solid #3E362E", marginTop: 10, paddingTop: 10, display: "flex", justifyContent: "flex-end", gap: 24 }}>
+            <div style={{ textAlign: "right" }}>
+              <div style={{ fontSize: 12, color: "#B7A98A" }}>Hrana skupaj</div>
+              <div style={{ fontSize: 14, color: "#FBF2E3", fontWeight: 600 }}>{fmtEUR(foodTotal)}</div>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <div style={{ fontSize: 12, color: "#B7A98A" }}>Dostava</div>
+              <div style={{ fontSize: 14, color: "#FBF2E3", fontWeight: 600 }}>{fmtEUR(fee)}</div>
+            </div>
+            <div style={{ textAlign: "right" }}>
+              <div style={{ fontSize: 12, color: "#B7A98A" }}>Skupaj</div>
+              <div style={{ fontSize: 18, color: "#F2B79A", fontWeight: 800 }}>{fmtEUR(grandTotal)}</div>
+            </div>
+          </div>
+          <p style={{ fontSize: 11, color: "#8A7A5F", margin: "8px 0 0", textAlign: "right" }}>
+            Zneski na osebo so zaokroženi navzgor na 5 centov, zato je njihova vsota lahko nekoliko višja od zgornjega
+            skupnega zneska.
+          </p>
+
+          {copyFallback && (
+            <div style={{ marginTop: 14, background: "#3E362E", border: "1px solid #55493A", borderRadius: 10, padding: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                <span style={{ fontSize: 11.5, color: "#E4B79A" }}>
+                  Samodejno kopiranje ni uspelo — označi besedilo spodaj in kopiraj ročno (Ctrl/Cmd+C).
+                </span>
+                <button
+                  onClick={() => setCopyFallback(null)}
+                  style={{ background: "none", border: "none", color: "#B7A98A", fontSize: 11.5, fontWeight: 600 }}
+                >
+                  Zapri
+                </button>
+              </div>
+              <textarea
+                readOnly
+                value={copyFallback}
+                onFocus={(e) => e.target.select()}
+                rows={6}
+                style={{
+                  width: "100%", background: "#1F1A15", color: "#FBF2E3", border: "1px solid #55493A",
+                  borderRadius: 8, padding: 8, fontSize: 12.5, fontFamily: "'Work Sans',sans-serif", resize: "vertical",
+                }}
+              />
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function GroupRow({ group, menuItems, names, onNamesChange, onRemove, onCopy, onAddLine, onRemoveLine, subtotal, units }) {
+  const [selMenu, setSelMenu] = useState("");
+  const [fraction, setFraction] = useState(1);
+  const [customName, setCustomName] = useState("");
+  const [customPrice, setCustomPrice] = useState("");
+  const [customQty, setCustomQty] = useState(1);
+
+  const addFromMenu = () => {
+    const item = menuItems.find((m) => m.id === selMenu);
+    if (!item) return;
+    const frac = parseNum(fraction) || 1;
+    onAddLine({
+      label: frac === 1 ? item.name : `${item.name} (${frac}x)`,
+      price: Math.round(item.price * frac * 100) / 100,
+      qty: frac,
+      itemName: item.name,
+      menuItemId: item.id,
+    });
+    setFraction(1);
+  };
+
+  const addCustom = () => {
+    if (!customName.trim()) return;
+    onAddLine({
+      label: customName.trim(),
+      price: parseNum(customPrice),
+      qty: parseNum(customQty) || 1,
+      itemName: customName.trim(),
+      menuItemId: null,
+    });
+    setCustomName("");
+    setCustomPrice("");
+    setCustomQty(1);
+  };
+
+  return (
+    <div style={{ border: "1px solid #EADFC7", borderRadius: 12, padding: 12, background: "#FEFBF3" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+        <input
+          type="text"
+          value={group.namesRaw}
+          onChange={(e) => onNamesChange(e.target.value)}
+          placeholder="Imena, ločena z vejico: npr. Miha, Ana, Jan"
+          style={{ fontWeight: 700 }}
+        />
+        <div style={{ marginLeft: "auto", fontWeight: 700, color: "#C1442B", whiteSpace: "nowrap" }}>{fmtEUR(subtotal)}</div>
+        <button onClick={onCopy} title="Podvoji skupino" style={{ background: "none", border: "none", color: "#8A7A5F" }}>
+          <Copy size={16} />
+        </button>
+        <button onClick={onRemove} style={{ background: "none", border: "none", color: "#B0503A" }}>
+          <Trash2 size={16} />
+        </button>
+      </div>
+      <div style={{ fontSize: 11.5, color: "#8A7A5F", marginBottom: 10 }}>
+        {names.length > 0
+          ? `${names.length} ${names.length === 1 ? "oseba" : "osebe/oseb"} · ${fmtEUR(names.length ? subtotal / names.length : 0)} na osebo (hrana) · ${units % 1 === 0 ? units : units.toFixed(2)} pic`
+          : "Vnesi vsaj eno ime, da se skupina upošteva v povzetku."}
+      </div>
+
+      {group.lines.length > 0 && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 10 }}>
+          {group.lines.map((l) => (
+            <div
+              key={l.id}
+              style={{
+                display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13,
+                background: "#F3E8D2", borderRadius: 7, padding: "5px 9px",
+              }}
+            >
+              <span>{l.label}</span>
+              <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 600 }}>{fmtEUR(l.price)}</span>
+                <button onClick={() => onRemoveLine(l.id)} style={{ background: "none", border: "none", color: "#9A7B4A" }}>
+                  <Trash2 size={13} />
+                </button>
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", maxWidth: "100%", minWidth: 0 }}>
+          <select value={selMenu} onChange={(e) => setSelMenu(e.target.value)} style={{ width: 240, maxWidth: "100%", minWidth: 0 }}>
+            <option value="">Iz menija…</option>
+            {menuItems.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.onSale ? "🔥 " : ""}
+                {(m.name || "(brez imena)").length > 38 ? (m.name || "").slice(0, 36).trimEnd() + "…" : m.name || "(brez imena)"} — {fmtEUR(m.price)}
+                {m.onSale && m.originalPrice ? ` (prej ${fmtEUR(m.originalPrice)})` : ""}
+              </option>
+            ))}
+          </select>
+          <input
+            type="number"
+            step="0.05"
+            value={fraction}
+            onChange={(e) => setFraction(e.target.value)}
+            title="Koliko pic skupina naroči (npr. 1.5)"
+            style={{ width: 64 }}
+          />
+          <button
+            onClick={addFromMenu}
+            disabled={!selMenu}
+            style={{
+              background: "#F3E8D2", border: "1px solid #E3D6B8", borderRadius: 8, padding: "7px 10px",
+              fontSize: 12.5, fontWeight: 600, color: "#6B5B3E", opacity: selMenu ? 1 : 0.5,
+            }}
+          >
+            Dodaj
+          </button>
+        </div>
+
+        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+          <input
+            type="text"
+            placeholder="Po meri: npr. sendviči"
+            value={customName}
+            onChange={(e) => setCustomName(e.target.value)}
+            style={{ width: 160 }}
+          />
+          <input
+            type="number"
+            step="0.10"
+            placeholder="€"
+            value={customPrice}
+            onChange={(e) => setCustomPrice(e.target.value)}
+            style={{ width: 64 }}
+          />
+          <input
+            type="number"
+            step="0.5"
+            value={customQty}
+            onChange={(e) => setCustomQty(e.target.value)}
+            title="Ekvivalent v pic (za porazdelitev dostave med skupinami)"
+            style={{ width: 56 }}
+          />
+          <button
+            onClick={addCustom}
+            style={{
+              background: "#F3E8D2", border: "1px solid #E3D6B8", borderRadius: 8, padding: "7px 10px",
+              fontSize: 12.5, fontWeight: 600, color: "#6B5B3E",
+            }}
+          >
+            Dodaj
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// =====================================================================
+// JULČI TAB — static menu, half-pizza-per-person ordering
+// =====================================================================
+const JULCI_MENU = [
+  { id: "sezonska", name: "Sezonska s šparglji", price: 16.0, ing: "" },
+  { id: "julci", name: "Julči", price: 13.6, ing: "paradižnik, šunka, gobe, sir, oliva" },
+  { id: "margarita", name: "Margarita", price: 12.5, ing: "paradižnik, sir" },
+  { id: "kraska", name: "Kraška", price: 15.5, ing: "paradižnik, šunka, gobe, sir, oliva, pršut" },
+  { id: "primorska", name: "Primorska", price: 15.3, ing: "paradižnik, gobe, gauda, mozzarella, oliva, pršut, rukola" },
+  { id: "tuna", name: "S tuno", price: 15.3, ing: "paradižnik, sir, tuna, oliva" },
+  { id: "kmecka", name: "Kmečka", price: 16.0, ing: "hr. omaka, šink, sir, kuhano jajce, zelenjava, klobasa" },
+  { id: "zurogoni", name: "Zurogoni", price: 14.6, ing: "paradižnik, šunka, gobe, sir, oliva, klobasa" },
+  { id: "barjanska", name: "Barjanska", price: 15.3, ing: "paradižnik, gobe, sir, hrenovka, oliva, jajce" },
+  { id: "planinska", name: "Planinska", price: 15.3, ing: "paradižnik, gobe, gauda, suha salama, oliva, kisla smetana" },
+  { id: "kebab", name: "Kebab", price: 15.3, ing: "paradižnik, čebula, kebab meso, sir, zelenjava, preliv" },
+  { id: "bbq", name: "BBQ", price: 16.0, ing: "" },
+  { id: "nacho", name: "Nacho", price: 15.3, ing: "paradižnik, načo sir, gauda, slanina, fižol, jalapeno paprika" },
+  { id: "vrazja", name: "Vražja", price: 14.6, ing: "pekoča omaka, šunka, gobe, sir, feferoni" },
+  { id: "ocvirkova", name: "Ocvirkova", price: 15.3, ing: "paradižnik, sir, ocvirki, pečeno jajce, pečena paprika" },
+  { id: "hrenova", name: "Hrenova", price: 15.3, ing: "hrenova omaka, sir, šink, paprika, oliva" },
+  { id: "4siri", name: "4 siri", price: 14.6, ing: "paradižnik, gorgonzola, mozzarella, gauda, skuta, paprika" },
+  { id: "genovese", name: "Genovese", price: 15.3, ing: "pelati, gobe, sir, oliva, češnjevec, genovese, kisla smetana, rukola" },
+  { id: "trnovska", name: "Trnovska", price: 14.6, ing: "paradižnik, mleto meso, gobe, sir, čebula" },
+  { id: "morska", name: "Morska", price: 15.3, ing: "paradižnik, sir, morski sadeži, škampi" },
+  { id: "vegeterijanska", name: "Vegeterijanska", price: 14.6, ing: "paradižnik, gobe, sir, zelenjava" },
+  { id: "vrtna", name: "Vrtna", price: 15.3, ing: "paradižnik, gobe, sir, oliva, sveža zelenjava" },
+  { id: "sank", name: "Šank (40 cm)", price: 10.4, ing: "manj sira, slanina, tržaška omaka" },
+];
+
+const JULCI_EXTRAS = [
+  { id: "sunka", name: "Šunka", price: 1.25 },
+  { id: "gobe", name: "Gobe", price: 1.25 },
+  { id: "oliva", name: "Oliva", price: 0.25 },
+  { id: "mozzarela", name: "Sir mozzarela", price: 1.5 },
+  { id: "gauda", name: "Sir gauda", price: 1.25 },
+  { id: "nacho", name: "Nacho sir", price: 1.25 },
+  { id: "rukola", name: "Rukola", price: 1.0 },
+  { id: "articoke", name: "Artičoke", price: 1.25 },
+  { id: "jajce", name: "Jajce", price: 0.5 },
+  { id: "ketchup", name: "Ketchup", price: 1.25 },
+  { id: "tatarska", name: "Tatarska omaka", price: 1.25 },
+  { id: "pekoca", name: "Pekoča omaka", price: 1.0 },
+  { id: "trzaska", name: "Tržaška omaka", price: 1.25 },
+  { id: "omaka", name: "Omaka", price: 1.0 },
+];
+
+const JULCI_MIN_ORDER = 30; // minimum order value (pizzas)
+const JULCI_FREE_DELIVERY_FROM = 50; // from this pizza total delivery is free
+const JULCI_DELIVERY_FEE = 3; // otherwise delivery costs this
+const JULCI_COUPON_VALUE = 1; // each coupon takes 1 € off the whole order
+
+// Round up to the nearest 25 cents (e.g. 7.01 -> 7.25).
+const ceil25 = (v) => Math.ceil(v * 4 - 1e-9) / 4;
+
+// Pure calculation. orders: [{id, name, flavor}], coupons: number.
+// Every person gets half a pizza; each flavor needs ceil(halves/2) pizzas,
+// so an odd number of halves leaves one half over. The leftover half's cost,
+// the delivery and the coupon discount are all shared equally between
+// everybody who ordered.
+function computeJulci(orders, coupons, menu, extras = JULCI_EXTRAS) {
+  const byId = {};
+  menu.forEach((m) => (byId[m.id] = m));
+  const exById = {};
+  extras.forEach((x) => (exById[x.id] = x));
+  const valid = orders.filter((o) => byId[o.flavor]);
+  const exCounts = {};
+  const personExtras = {};
+  valid.forEach((o) => {
+    const list = o.extrasOn ? (o.extras || []).filter((id) => exById[id]) : [];
+    personExtras[o.id] = list;
+    list.forEach((id) => (exCounts[id] = (exCounts[id] || 0) + 1));
+  });
+  const extraLines = extras
+    .filter((x) => exCounts[x.id])
+    .map((x) => ({ id: x.id, name: x.name, price: x.price, qty: exCounts[x.id] }));
+  const extrasTotal = Math.round(extraLines.reduce((t, l) => t + l.qty * l.price, 0) * 100) / 100;
+  const halves = {};
+  valid.forEach((o) => (halves[o.flavor] = (halves[o.flavor] || 0) + (o.whole ? 2 : 1)));
+
+  let pizzaTotal = 0;
+  let leftoverCost = 0;
+  const lines = [];
+  const leftovers = [];
+  menu.forEach((m) => {
+    const h = halves[m.id] || 0;
+    if (!h) return;
+    const pizzas = Math.ceil(h / 2);
+    pizzaTotal += pizzas * m.price;
+    lines.push({ id: m.id, name: m.name, price: m.price, halves: h, pizzas });
+    if (h % 2 === 1) {
+      leftoverCost += m.price / 2;
+      leftovers.push({ id: m.id, name: m.name, price: m.price });
+    }
+  });
+  pizzaTotal = Math.round(pizzaTotal * 100) / 100;
+  leftoverCost = Math.round(leftoverCost * 100) / 100;
+
+  const n = valid.length;
+  const orderValue = Math.round((pizzaTotal + extrasTotal) * 100) / 100;
+  const delivery = n > 0 ? (orderValue >= JULCI_FREE_DELIVERY_FROM ? 0 : JULCI_DELIVERY_FEE) : 0;
+  const couponCount = Math.max(0, Math.floor(Number(coupons) || 0));
+  const discount = Math.min(couponCount * JULCI_COUPON_VALUE, orderValue + delivery);
+  const total = Math.round((orderValue + delivery - discount) * 100) / 100;
+  const sharedExtra = n > 0 ? (delivery - discount + leftoverCost) / n : 0;
+
+  // summary is ordered alphabetically by pizza, then by person name
+  const sortedValid = [...valid].sort(
+    (a, b) =>
+      byId[a.flavor].name.localeCompare(byId[b.flavor].name, "sl") ||
+      (a.name || "").localeCompare(b.name || "", "sl")
+  );
+  const people = sortedValid.map((o) => {
+    const m = byId[o.flavor];
+    const mine = personExtras[o.id] || [];
+    const extrasCost = mine.reduce((t, id) => t + exById[id].price, 0);
+    const exact = (o.whole ? m.price : m.price / 2) + extrasCost + sharedExtra;
+    return {
+      id: o.id, name: o.name, flavorName: o.whole ? m.name + " (cela)" : m.name, extraNames: mine.map((id) => exById[id].name), extrasCost,
+      exact, pay: Math.max(0, ceil25(exact)),
+    };
+  });
+  const collected = people.reduce((s, p) => s + p.pay, 0);
+
+  return {
+    n, lines, leftovers, leftoverCost, pizzaTotal, extrasTotal, extraLines, orderValue, delivery, discount, couponCount, total, people, collected,
+    pizzaCount: lines.reduce((s, l) => s + l.pizzas, 0),
+    missingMin: n > 0 ? Math.max(0, Math.round((JULCI_MIN_ORDER - orderValue) * 100) / 100) : 0,
+    missingFree: n > 0 ? Math.max(0, Math.round((JULCI_FREE_DELIVERY_FROM - orderValue) * 100) / 100) : 0,
+  };
+}
+
+// Copies text; resolves true on success, false if the caller should show the
+// text for manual copying.
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch {
+    return false;
+  }
+}
+
+function JulciTab() {
+  const [orders, setOrders] = useState([{ id: uid(), name: "", flavor: "" }]);
+  const [coupons, setCoupons] = useState(0);
+  const [paid, setPaid] = useState({});
+  const [copyOk, setCopyOk] = useState(false);
+  const [copyFallback, setCopyFallback] = useState(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
+
+  // ---- persistence (db capability), separate document from the Wolt tab ----
+  const DB_PATH = "state/julci";
+  const [dbStatus, setDbStatus] = useState("connecting");
+  const [hydrated, setHydrated] = useState(false);
+  const dbRef = useRef(null);
+  const lastSyncedRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsub = null;
+    (async () => {
+      const claudeApi = window.claude;
+      if (!claudeApi || !claudeApi.use) {
+        setDbStatus("offline");
+        setHydrated(true);
+        return;
+      }
+      let db = null;
+      try {
+        db = await claudeApi.use("db");
+      } catch {
+        db = null;
+      }
+      if (cancelled) return;
+      if (!db) {
+        setDbStatus("offline");
+        setHydrated(true);
+        return;
+      }
+      dbRef.current = db;
+      unsub = db.doc(DB_PATH).onSnapshot(
+        (snap) => {
+          if (cancelled) return;
+          if (snap.exists) {
+            const data = snap.data() || {};
+            const json = JSON.stringify(data);
+            if (json !== lastSyncedRef.current) {
+              lastSyncedRef.current = json;
+              if (Array.isArray(data.orders) && data.orders.length) setOrders(data.orders);
+              if (typeof data.coupons !== "undefined") setCoupons(data.coupons);
+              if (data.paid && typeof data.paid === "object") setPaid(data.paid);
+            }
+          }
+          setDbStatus("synced");
+          setHydrated(true);
+        },
+        () => {
+          setDbStatus("offline");
+          setHydrated(true);
+        }
+      );
+    })();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated || !dbRef.current) return;
+    const payload = { orders, coupons: Math.max(0, Math.floor(parseNum(coupons))), paid };
+    const json = JSON.stringify(payload);
+    if (json === lastSyncedRef.current) return;
+    const t = setTimeout(() => {
+      lastSyncedRef.current = json;
+      dbRef.current.doc(DB_PATH).set(payload).catch(() => setDbStatus("offline"));
+    }, 700);
+    return () => clearTimeout(t);
+  }, [orders, coupons, paid, hydrated]);
+
+  // ---- editing ----
+  const addOrder = () => setOrders((o) => [...o, { id: uid(), name: "", flavor: "" }]);
+  const toggleExtra = (rowId, exId) =>
+    setOrders((o) =>
+      o.map((x) => {
+        if (x.id !== rowId) return x;
+        const cur = x.extras || [];
+        return { ...x, extras: cur.includes(exId) ? cur.filter((e) => e !== exId) : [...cur, exId] };
+      })
+    );
+  const updateOrder = (id, patch) => setOrders((o) => o.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+  const removeOrder = (id) =>
+    setOrders((o) => {
+      const next = o.filter((x) => x.id !== id);
+      return next.length ? next : [{ id: uid(), name: "", flavor: "" }];
+    });
+  const addHalf = (flavor) =>
+    setOrders((o) => {
+      // fill the first empty row if there is one, otherwise add a new one
+      const emptyIdx = o.findIndex((x) => !x.flavor && !x.name.trim());
+      if (emptyIdx >= 0) return o.map((x, i) => (i === emptyIdx ? { ...x, flavor } : x));
+      return [...o, { id: uid(), name: "", flavor }];
+    });
+  const clearAll = () => {
+    const hasContent = orders.some((o) => o.name.trim() || o.flavor) || parseNum(coupons) > 0;
+    if (!hasContent) return;
+    if (!confirmClear) {
+      setConfirmClear(true);
+      setTimeout(() => setConfirmClear(false), 3000);
+      return;
+    }
+    setOrders([{ id: uid(), name: "", flavor: "" }]);
+    setCoupons(0);
+    setPaid({});
+    setConfirmClear(false);
+  };
+  const togglePaid = (id) => setPaid((p) => ({ ...p, [id]: !p[id] }));
+
+  // ---- calculation ----
+  const calc = computeJulci(orders, parseNum(coupons), JULCI_MENU);
+  const labelFor = (p) => (p.name && p.name.trim()) || "(brez imena)";
+  const paidCount = calc.people.filter((p) => paid[p.id]).length;
+
+  const buildSummaryText = () =>
+    calc.people.map((p) => `${labelFor(p)} — ${p.flavorName}${p.extraNames.length ? " + " + p.extraNames.join(", ") : ""}: ${fmtEUR(p.pay)}`).join("\n");
+
+  const copySummary = async () => {
+    const text = buildSummaryText();
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopyOk(true);
+      setCopyFallback(null);
+      setTimeout(() => setCopyOk(false), 1800);
+    } else {
+      setCopyFallback(text);
+    }
+  };
+
+  const heading = { fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 };
+  const smallMuted = { fontSize: 12.5, color: "#8A7A5F" };
+
+  return (
+    <div
+      style={{
+        minHeight: "100%",
+        background: "#FBF2E3",
+        color: "#2B2420",
+        fontFamily: "'Work Sans', system-ui, sans-serif",
+        padding: "28px 16px 60px",
+      }}
+    >
+      <div style={{ maxWidth: 880, margin: "0 auto" }}>
+        {/* Header */}
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}>
+          <div
+            style={{
+              width: 44, height: 44, borderRadius: 12, background: "#C1442B",
+              display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+            }}
+          >
+            <Pizza size={24} color="#FBF2E3" />
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <h1 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 26, fontWeight: 800, margin: 0 }}>Julči</h1>
+            <p style={{ margin: "2px 0 0", fontSize: 13.5, color: "#8A7A5F" }}>
+              Vsak dobi pol pice (velikost Lačna). Pice se naročajo cele, zato poskrbi, da pri vsaki vrsti sodo število
+              polovic — sicer ostane višek.
+            </p>
+            <p style={{ margin: "4px 0 0", fontSize: 11.5, fontWeight: 600 }}>
+              {dbStatus === "connecting" && <span style={{ color: "#8A7A5F" }}>⏳ Preverjam shrambo …</span>}
+              {dbStatus === "synced" && <span style={{ color: "#4C7A52" }}>💾 Podatki se samodejno shranjujejo v tem brskalniku</span>}
+              {dbStatus === "offline" && (
+                <span style={{ color: "#B0503A" }}>⚠ Shranjevanje trenutno ni na voljo — spremembe se ne bodo ohranile</span>
+              )}
+            </p>
+          </div>
+        </div>
+
+        {/* ORDERS */}
+        <section className="card" style={{ padding: 18, marginTop: 20 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
+            <Users size={18} color="#C1442B" />
+            <h2 style={heading}>Naročila</h2>
+            <button
+              onClick={clearAll}
+              style={{
+                display: "flex", alignItems: "center", gap: 6,
+                background: confirmClear ? "#F3D6C8" : "none",
+                border: confirmClear ? "1px solid #C1442B" : "1px solid #E3D6B8",
+                borderRadius: 9, padding: "6px 11px", fontSize: 12.5, fontWeight: 600,
+                color: confirmClear ? "#C1442B" : "#9A7B4A", marginLeft: "auto",
+              }}
+            >
+              <Trash2 size={13} /> {confirmClear ? "Res počisti?" : "Počisti naročila"}
+            </button>
+          </div>
+          <p style={{ ...smallMuted, margin: "0 0 14px" }}>
+            Vsaka vrstica je ena oseba; privzeto z eno polovico pice, z gumbom »Cela« pa s celo.
+          </p>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {orders.map((o) => (
+              <div key={o.id} style={{ borderBottom: "1px solid #EFE4CC", paddingBottom: 8 }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                  <input
+                    type="text"
+                    value={o.name}
+                    onChange={(e) => updateOrder(o.id, { name: e.target.value })}
+                    placeholder="Ime"
+                    style={{ flex: "1 1 130px", minWidth: 0, fontWeight: 600 }}
+                  />
+                  <select
+                    value={o.flavor}
+                    onChange={(e) => updateOrder(o.id, { flavor: e.target.value })}
+                    style={{ flex: "2 1 200px", minWidth: 0 }}
+                  >
+                    <option value="">Izberi pico…</option>
+                    {JULCI_MENU.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} — {fmtEUR(m.price)}
+                      </option>
+                    ))}
+                  </select>
+                  <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 13, fontWeight: 600, color: "#6B5B3E", cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={!!o.extrasOn}
+                      onChange={(e) =>
+                        updateOrder(o.id, e.target.checked ? { extrasOn: true } : { extrasOn: false, extras: [] })
+                      }
+                      style={{ width: 16, height: 16, accentColor: "#C1442B", cursor: "pointer" }}
+                    />
+                    Dodatki
+                    {o.extrasOn && (o.extras || []).length > 0 ? ` (${o.extras.length})` : ""}
+                  </label>
+                  <button
+                    onClick={() => updateOrder(o.id, { whole: !o.whole })}
+                    aria-pressed={!!o.whole}
+                    title="Oseba dobi celo pico"
+                    style={{
+                      borderRadius: 999, padding: "5px 13px", fontSize: 13, fontWeight: 700,
+                      background: o.whole ? "#C1442B" : "#FEFBF3", color: o.whole ? "#fff" : "#6B5B3E",
+                      border: o.whole ? "1px solid #C1442B" : "1px solid #E3D6B8",
+                    }}
+                  >
+                    Cela
+                  </button>
+                  <button
+                    onClick={() => removeOrder(o.id)}
+                    title="Odstrani"
+                    style={{ background: "none", border: "none", color: "#B0503A" }}
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+                {o.extrasOn && (
+                  <div
+                    style={{
+                      display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 8, marginTop: 8,
+                    }}
+                  >
+                    {JULCI_EXTRAS.map((x) => {
+                      const on = (o.extras || []).includes(x.id);
+                      return (
+                        <button
+                          key={x.id}
+                          onClick={() => toggleExtra(o.id, x.id)}
+                          style={{
+                            display: "flex", alignItems: "center", gap: 8, textAlign: "left",
+                            background: on ? "#FCE3D6" : "#FEFBF3", border: on ? "1px solid #C1442B" : "1px solid #EADFC7",
+                            borderRadius: 12, padding: "8px 10px", fontSize: 13.5, color: "#2B2420",
+                          }}
+                        >
+                          <span
+                            style={{
+                              width: 16, height: 16, borderRadius: "50%", flexShrink: 0, border: "1.5px solid #C1442B",
+                              background: on ? "#C1442B" : "transparent", color: "#fff", fontSize: 10, lineHeight: "13px", textAlign: "center",
+                            }}
+                          >
+                            {on ? "✓" : ""}
+                          </span>
+                          <span style={{ flex: 1, minWidth: 0 }}>{x.name}</span>
+                          <span style={{ color: "#C1442B", fontWeight: 600, fontSize: 12.5, whiteSpace: "nowrap" }}>{fmtEUR(x.price)}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <button
+            onClick={addOrder}
+            style={{
+              display: "flex", alignItems: "center", gap: 6, background: "#C1442B", color: "#fff", border: "none",
+              borderRadius: 9, padding: "9px 14px", fontSize: 13.5, fontWeight: 700, marginTop: 14,
+            }}
+          >
+            <Plus size={15} /> Dodaj osebo
+          </button>
+        </section>
+
+        {/* TO ORDER + LEFTOVER */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+            <ClipboardList size={18} color="#C1442B" />
+            <h2 style={heading}>Za naročiti</h2>
+            {calc.pizzaCount > 0 && (
+              <span style={{ ...smallMuted, fontWeight: 600 }}>
+                skupaj {calc.pizzaCount} {calc.pizzaCount === 1 ? "pica" : "pic"}
+              </span>
+            )}
+          </div>
+          {calc.lines.length === 0 ? (
+            <p style={{ fontSize: 13, color: "#8A7A5F", margin: 0 }}>
+              Ko izbereš pice, se tu izpiše seznam za naročilo.
+            </p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th style={{ width: "46%" }}>Pica</th>
+                    <th>Polovic</th>
+                    <th>Naročiti</th>
+                    <th>Cena</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {calc.lines.map((l) => (
+                    <tr key={l.id}>
+                      <td style={{ fontWeight: 600 }}>{l.name}</td>
+                      <td style={{ color: l.halves % 2 ? "#B0503A" : "inherit", fontWeight: l.halves % 2 ? 700 : 400 }}>
+                        {l.halves}
+                      </td>
+                      <td>{l.pizzas}x</td>
+                      <td>{fmtEUR(l.pizzas * l.price)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr style={{ borderTop: "2px solid #EADFC7" }}>
+                    <td style={{ fontWeight: 800 }}>Skupaj pice</td>
+                    <td style={{ fontWeight: 700 }}>{calc.lines.reduce((t, l) => t + l.halves, 0)}</td>
+                    <td style={{ fontWeight: 800 }}>{calc.pizzaCount}x</td>
+                    <td style={{ fontWeight: 800 }}>{fmtEUR(calc.pizzaTotal)}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+
+          {calc.extraLines.length > 0 && (
+            <div style={{ marginTop: 12, fontSize: 13 }}>
+              <div style={{ ...smallMuted, fontWeight: 700, textTransform: "uppercase", letterSpacing: ".04em", marginBottom: 4 }}>
+                Dodatki
+              </div>
+              {calc.extraLines.map((l) => (
+                <div key={l.id} style={{ display: "flex", justifyContent: "space-between", padding: "2px 0" }}>
+                  <span style={{ fontWeight: 600 }}>{l.name}</span>
+                  <span>{l.qty}x · {fmtEUR(l.qty * l.price)}</span>
+                </div>
+              ))}
+              <div style={{ display: "flex", justifyContent: "space-between", padding: "4px 0 0", marginTop: 4, borderTop: "2px solid #EADFC7", fontWeight: 800 }}>
+                <span>Skupaj dodatki</span>
+                <span>{calc.extraLines.reduce((t, l) => t + l.qty, 0)}x · {fmtEUR(calc.extrasTotal)}</span>
+              </div>
+            </div>
+          )}
+
+          {calc.n > 0 && (
+            <div
+              style={{
+                display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 6,
+                marginTop: 12, padding: "10px 12px", background: "#F3E8D2", borderRadius: 10, fontWeight: 800,
+              }}
+            >
+              <span>
+                Vse skupaj: {calc.pizzaCount} {calc.pizzaCount === 1 ? "pica" : "pic"}
+                {calc.extraLines.length > 0 ? ` + ${calc.extraLines.reduce((t, l) => t + l.qty, 0)} dodatkov` : ""}
+              </span>
+              <span style={{ color: "#C1442B" }}>{fmtEUR(calc.orderValue)}</span>
+            </div>
+          )}
+
+          {calc.n > 0 && calc.leftovers.length === 0 && (
+            <div
+              style={{
+                display: "flex", gap: 8, alignItems: "center", marginTop: 12, fontSize: 13, color: "#3F6B44",
+                background: "#E8F1E6", borderRadius: 10, padding: "8px 12px",
+              }}
+            >
+              <Check size={15} /> Brez viška — vse pice se porabijo.
+            </div>
+          )}
+
+          {calc.leftovers.length > 0 && (
+            <div
+              style={{
+                marginTop: 12, background: "#FCEFE1", border: "1px solid #F0CDB4", borderRadius: 10, padding: "10px 12px",
+              }}
+            >
+              <div style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13.5, fontWeight: 700, color: "#9A3B22" }}>
+                <AlertTriangle size={15} /> Ostane višek: {calc.leftovers.length}{" "}
+                {calc.leftovers.length === 1 ? "polovica" : "polovic"} ({fmtEUR(calc.leftoverCost)})
+              </div>
+              <p style={{ fontSize: 12.5, color: "#6B5B3E", margin: "6px 0 8px" }}>
+                Če se nekdo odloči za eno od teh pic, višek izgine. Stroške viška sicer enakomerno plačajo vsi.
+              </p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {calc.leftovers.map((l) => (
+                  <button
+                    key={l.id}
+                    onClick={() => addHalf(l.id)}
+                    title="Dodaj še eno polovico"
+                    style={{
+                      background: "#fff", border: "1px solid #E3D6B8", borderRadius: 999, padding: "5px 11px",
+                      fontSize: 12.5, fontWeight: 600, color: "#6B5B3E",
+                    }}
+                  >
+                    + pol {l.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* COUPONS + DELIVERY */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}>
+            <Truck size={18} color="#C1442B" />
+            <h2 style={heading}>Kuponi in dostava</h2>
+          </div>
+          <div style={{ width: 160, marginBottom: 10 }}>
+            <label style={{ fontSize: 12, color: "#8A7A5F", fontWeight: 600 }}>Število kuponov (1 kupon = 1 €)</label>
+            <input type="number" min="0" step="1" value={coupons} onChange={(e) => setCoupons(e.target.value)} />
+          </div>
+          <div style={{ ...smallMuted, display: "flex", flexDirection: "column", gap: 4 }}>
+            <span>
+              Minimalno naročilo: {fmtEUR(JULCI_MIN_ORDER)} · brezplačna dostava od {fmtEUR(JULCI_FREE_DELIVERY_FROM)}, sicer{" "}
+              {fmtEUR(JULCI_DELIVERY_FEE)}.
+            </span>
+            {calc.n > 0 && calc.missingMin > 0 && (
+              <span style={{ color: "#9A3B22", fontWeight: 700 }}>
+                ⚠ Do minimalnega naročila manjka še {fmtEUR(calc.missingMin)}.
+              </span>
+            )}
+            {calc.n > 0 && calc.missingMin === 0 && calc.missingFree > 0 && (
+              <span>Do brezplačne dostave manjka še {fmtEUR(calc.missingFree)}.</span>
+            )}
+            {calc.n > 0 && calc.missingFree === 0 && <span style={{ color: "#3F6B44", fontWeight: 600 }}>Dostava je brezplačna.</span>}
+          </div>
+        </section>
+
+        {/* SUMMARY */}
+        <section className="card" style={{ padding: 18, marginTop: 18, background: "#2B2420", borderColor: "#2B2420" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14, gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+              <h2 style={{ ...heading, color: "#FBF2E3" }}>Povzetek</h2>
+              {calc.n > 0 && (
+                <span style={{ fontSize: 12, color: paidCount === calc.n ? "#8FB893" : "#B7A98A" }}>
+                  plačano {paidCount}/{calc.n}
+                </span>
+              )}
+            </div>
+            <button
+              onClick={copySummary}
+              style={{
+                display: "flex", alignItems: "center", gap: 6, background: copyOk ? "#4C7A52" : "#3E362E",
+                color: "#FBF2E3", border: "1px solid #55493A", borderRadius: 9, padding: "7px 12px",
+                fontSize: 12.5, fontWeight: 600,
+              }}
+            >
+              {copyOk ? <Check size={14} /> : <Copy size={14} />}
+              {copyOk ? "Kopirano" : "Kopiraj povzetek"}
+            </button>
+          </div>
+
+          <div style={{ overflowX: "auto" }}>
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ color: "#B7A98A" }}>Oseba</th>
+                  <th style={{ color: "#B7A98A" }}>Pica</th>
+                  <th style={{ color: "#B7A98A" }}>Znesek</th>
+                  <th style={{ color: "#B7A98A", textAlign: "center" }}>Plačano</th>
+                </tr>
+              </thead>
+              <tbody>
+                {calc.people.length === 0 && (
+                  <tr>
+                    <td colSpan={4} style={{ color: "#8A7A5F", fontSize: 13, padding: "10px 8px" }}>
+                      Dodaj osebe in izberi pice, da se izračuna povzetek.
+                    </td>
+                  </tr>
+                )}
+                {calc.people.map((p) => {
+                  const isPaid = !!paid[p.id];
+                  return (
+                    <tr key={p.id} style={{ borderTop: "1px solid #3E362E" }}>
+                      <td style={{ color: isPaid ? "#7A9E7E" : "#FBF2E3", fontWeight: 600, textDecoration: isPaid ? "line-through" : "none" }}>
+                        {labelFor(p)}
+                      </td>
+                      <td style={{ color: "#B7A98A", fontSize: 13 }}>
+                        {p.flavorName}
+                        {p.extraNames.length > 0 && <div style={{ fontSize: 11.5, color: "#8A7A5F" }}>+ {p.extraNames.join(", ")}</div>}
+                      </td>
+                      <td style={{ color: isPaid ? "#8FB893" : "#F2B79A", fontWeight: 700, whiteSpace: "nowrap" }}>
+                        {fmtEUR(p.pay)}
+                      </td>
+                      <td style={{ textAlign: "center" }}>
+                        <input
+                          type="checkbox"
+                          checked={isPaid}
+                          onChange={() => togglePaid(p.id)}
+                          style={{ width: 18, height: 18, accentColor: "#4C7A52", cursor: "pointer" }}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          {calc.n > 0 && (
+            <>
+              <div
+                style={{
+                  borderTop: "1px solid #3E362E", marginTop: 10, paddingTop: 10, display: "flex",
+                  justifyContent: "flex-end", flexWrap: "wrap", gap: "8px 24px",
+                }}
+              >
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 12, color: "#B7A98A" }}>Pice</div>
+                  <div style={{ fontSize: 14, color: "#FBF2E3", fontWeight: 600 }}>{fmtEUR(calc.pizzaTotal)}</div>
+                </div>
+                {calc.extrasTotal > 0 && (
+                  <div style={{ textAlign: "right" }}>
+                    <div style={{ fontSize: 12, color: "#B7A98A" }}>Dodatki</div>
+                    <div style={{ fontSize: 14, color: "#FBF2E3", fontWeight: 600 }}>{fmtEUR(calc.extrasTotal)}</div>
+                  </div>
+                )}
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 12, color: "#B7A98A" }}>Dostava</div>
+                  <div style={{ fontSize: 14, color: "#FBF2E3", fontWeight: 600 }}>{fmtEUR(calc.delivery)}</div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 12, color: "#B7A98A" }}>Popust ({calc.couponCount} kupon.)</div>
+                  <div style={{ fontSize: 14, color: "#8FB893", fontWeight: 600 }}>
+                    {calc.discount > 0 ? "−" : ""}
+                    {fmtEUR(calc.discount)}
+                  </div>
+                </div>
+                <div style={{ textAlign: "right" }}>
+                  <div style={{ fontSize: 12, color: "#B7A98A" }}>Za plačati</div>
+                  <div style={{ fontSize: 18, color: "#F2B79A", fontWeight: 800 }}>{fmtEUR(calc.total)}</div>
+                </div>
+              </div>
+              <p style={{ fontSize: 11, color: "#8A7A5F", margin: "8px 0 0", textAlign: "right" }}>
+                Vsak plača pol svoje pice (ali celo, če je izbrano »Cela») + svoje dodatke + enak del dostave, viška in popusta, zaokroženo navzgor na 25 centov
+                (pobrano skupaj {fmtEUR(calc.collected)}).
+              </p>
+            </>
+          )}
+
+          {copyFallback && (
+            <div style={{ marginTop: 14, background: "#3E362E", border: "1px solid #55493A", borderRadius: 10, padding: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6, gap: 8 }}>
+                <span style={{ fontSize: 11.5, color: "#E4B79A" }}>
+                  Samodejno kopiranje ni uspelo — označi besedilo spodaj in kopiraj ročno (Ctrl/Cmd+C).
+                </span>
+                <button
+                  onClick={() => setCopyFallback(null)}
+                  style={{ background: "none", border: "none", color: "#B7A98A", fontSize: 11.5, fontWeight: 600 }}
+                >
+                  Zapri
+                </button>
+              </div>
+              <textarea
+                readOnly
+                value={copyFallback}
+                onFocus={(e) => e.target.select()}
+                rows={6}
+                style={{
+                  width: "100%", background: "#1F1A15", color: "#FBF2E3", border: "1px solid #55493A",
+                  borderRadius: 8, padding: 8, fontSize: 12.5, fontFamily: "'Work Sans',sans-serif", resize: "vertical",
+                }}
+              />
+            </div>
+          )}
+        </section>
+
+        {/* STATIC MENU REFERENCE */}
+        <section className="card" style={{ padding: 18, marginTop: 18 }}>
+          <button
+            onClick={() => setShowMenu((s) => !s)}
+            style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", padding: 0 }}
+          >
+            {showMenu ? <ChevronDown size={18} color="#8A7A5F" /> : <ChevronRight size={18} color="#8A7A5F" />}
+            <h2 style={heading}>Meni (Lačna)</h2>
+            <span style={{ fontSize: 12.5, color: "#8A7A5F", fontWeight: 500 }}>({JULCI_MENU.length} pic)</span>
+          </button>
+          {showMenu && (
+            <div style={{ overflowX: "auto", marginTop: 8 }}>
+              <table>
+                <tbody>
+                  {JULCI_MENU.map((m) => (
+                    <tr key={m.id} style={{ borderTop: "1px solid #EFE4CC" }}>
+                      <td style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{m.name}</td>
+                      <td style={{ fontSize: 12.5, color: "#8A7A5F" }}>{m.ing}</td>
+                      <td style={{ fontWeight: 700, color: "#C1442B", whiteSpace: "nowrap" }}>{fmtEUR(m.price)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p style={{ ...smallMuted, margin: "8px 0 0" }}>
+                Brez Srčne 1 in 2, Družinske, Živ žava in otroškega paketa (niso primerni za polovice).
+              </p>
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function TabBar({ tab, onChange }) {
+  const tabs = [["wolt", "Wolt"], ["julci", "Julči"]];
+  return (
+    <div style={{ padding: "16px 16px 0", background: "#FBF2E3" }}>
+      <div style={{ maxWidth: 880, margin: "0 auto" }}>
+        <div
+          role="tablist"
+          style={{ display: "inline-flex", gap: 4, background: "#F3E8D2", border: "1px solid #E3D6B8", borderRadius: 12, padding: 4 }}
+        >
+          {tabs.map(([id, label]) => (
+            <button
+              key={id}
+              role="tab"
+              aria-selected={tab === id}
+              onClick={() => onChange(id)}
+              style={{
+                border: "none", borderRadius: 9, padding: "8px 20px", fontSize: 14, fontWeight: 700,
+                fontFamily: "'Baloo 2',sans-serif",
+                background: tab === id ? "#C1442B" : "transparent",
+                color: tab === id ? "#fff" : "#6B5B3E",
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function App() {
+  const [tab, setTab] = useState(() => {
+    try {
+      return localStorage.getItem("narocilo-tab") === "julci" ? "julci" : "wolt";
+    } catch {
+      return "wolt";
+    }
+  });
+  const choose = (t) => {
+    setTab(t);
+    try {
+      localStorage.setItem("narocilo-tab", t);
+    } catch {}
+  };
+  // Both tabs stay mounted (just hidden) so switching never loses typed input.
+  return (
+    <div style={{ minHeight: "100%", background: "#FBF2E3" }}>
+      <TabBar tab={tab} onChange={choose} />
+      <div style={{ display: tab === "wolt" ? "block" : "none" }}>
+        <WoltTab />
+      </div>
+      <div style={{ display: tab === "julci" ? "block" : "none" }}>
+        <JulciTab />
+      </div>
+    </div>
+  );
+}
+
+const rootEl = document.getElementById("root");
+ReactDOM.createRoot(rootEl).render(<App />);
+</script>
+</body>
+</html>
