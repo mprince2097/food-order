@@ -28,17 +28,24 @@
   function read(path) {
     try { var raw = localStorage.getItem(PREFIX + path); return raw ? JSON.parse(raw) : null; } catch (e) { return null; }
   }
+  var listeners = {};
   var localDb = {
     doc: function (path) {
       return {
         onSnapshot: function (ok) {
+          var list = (listeners[path] = listeners[path] || []);
+          list.push(ok);
           var data = read(path);
           setTimeout(function () { ok({ exists: !!data, data: function () { return data; } }); }, 0);
-          return function () {};
+          return function () { listeners[path] = (listeners[path] || []).filter(function (f) { return f !== ok; }); };
         },
         set: function (payload) {
-          try { localStorage.setItem(PREFIX + path, JSON.stringify(payload)); return Promise.resolve(); }
-          catch (e) { return Promise.reject(e); }
+          try {
+            localStorage.setItem(PREFIX + path, JSON.stringify(payload));
+            var copy = JSON.parse(JSON.stringify(payload));
+            (listeners[path] || []).forEach(function (f) { f({ exists: true, data: function () { return copy; } }); });
+            return Promise.resolve();
+          } catch (e) { return Promise.reject(e); }
         },
       };
     },
@@ -238,7 +245,7 @@ function loadTesseract() {
   return tesseractPromise;
 }
 
-function WoltTab() {
+function WoltTab({ onSave, restaurants }) {
   const [menuItems, setMenuItems] = useState([
     { id: uid(), name: "Margherita", price: 7.5, onSale: false, originalPrice: null },
     { id: uid(), name: "Šunka in gobe", price: 8.9, onSale: false, originalPrice: null },
@@ -247,6 +254,9 @@ function WoltTab() {
     { id: uid(), namesRaw: "", lines: [] },
   ]);
   const [deliveryFee, setDeliveryFee] = useState(0);
+  const [restaurant, setRestaurant] = useState("");
+  const [savedId, setSavedId] = useState(null);
+  const [savedAt, setSavedAt] = useState(null);
 
   const [pasteText, setPasteText] = useState("");
   const [showImport, setShowImport] = useState(false);
@@ -306,6 +316,9 @@ function WoltTab() {
               if (Array.isArray(data.menuItems)) setMenuItems(data.menuItems);
               if (Array.isArray(data.groups)) setGroups(data.groups);
               if (typeof data.deliveryFee !== "undefined") setDeliveryFee(data.deliveryFee);
+              if (typeof data.restaurant === "string") setRestaurant(data.restaurant);
+              setSavedId(data.savedId || null);
+              setSavedAt(data.savedAt || null);
               if (data.paid && typeof data.paid === "object") setPaid(data.paid);
             }
           }
@@ -326,7 +339,7 @@ function WoltTab() {
 
   useEffect(() => {
     if (!hydrated || !dbRef.current) return;
-    const payload = { menuItems, groups, deliveryFee: parseNum(deliveryFee), paid };
+    const payload = { menuItems, groups, deliveryFee: parseNum(deliveryFee), paid, restaurant, savedId, savedAt };
     const json = JSON.stringify(payload);
     if (json === lastSyncedRef.current) return;
     const t = setTimeout(() => {
@@ -334,7 +347,7 @@ function WoltTab() {
       dbRef.current.doc(DB_PATH).set(payload).catch(() => setDbStatus("offline"));
     }, 700);
     return () => clearTimeout(t);
-  }, [menuItems, groups, deliveryFee, paid, hydrated]);
+  }, [menuItems, groups, deliveryFee, paid, restaurant, savedId, savedAt, hydrated]);
 
   // ---- menu ----
   const addMenuItem = () =>
@@ -408,6 +421,8 @@ function WoltTab() {
     }
     setGroups([{ id: uid(), namesRaw: "", lines: [] }]);
     setConfirmClearGroups(false);
+    setSavedId(null);
+    setSavedAt(null);
   };
   const removeGroup = (id) => setGroups((g) => g.filter((x) => x.id !== id));
   const copyGroup = (id) =>
@@ -505,6 +520,23 @@ function WoltTab() {
     return Array.from(map.values()).sort((a, b) => b.qty - a.qty);
   })();
   const fmtQty = (q) => (Math.round(q * 100) / 100 % 1 === 0 ? q.toFixed(0) : (Math.round(q * 100) / 100).toString().replace(".", ","));
+
+  const saveOrdered = () => {
+    const id = savedId || uid();
+    const now = new Date().toISOString();
+    onSave({
+      id, source: "wolt", restaurant: restaurant.trim(), day: todayKey(), createdAt: now,
+      total: Math.round(grandTotal * 100) / 100, delivery: fee, discount: 0,
+      people: activeGroups.flatMap((g) => {
+        const n = names(g);
+        const pp = (subtotal(g) + (groupDeliveryShares[g.id] || 0)) / n.length;
+        const items = Array.from(new Set(g.lines.map((l) => (l.itemName || l.label || "").trim()).filter(Boolean)));
+        return n.map((name) => ({ name, items, amount: roundUp5c(pp) }));
+      }),
+    });
+    setSavedId(id);
+    setSavedAt(now);
+  };
 
   const buildSummaryText = () => {
     const blocks = activeGroups.map((g) => {
@@ -617,6 +649,8 @@ function WoltTab() {
             </p>
           </div>
         </div>
+
+        <RestaurantField value={restaurant} onChange={setRestaurant} restaurants={restaurants} />
 
         {/* MENU */}
         <section className="card" style={{ padding: 18, marginTop: 20 }}>
@@ -1046,6 +1080,13 @@ function WoltTab() {
             </div>
           )}
         </section>
+
+        <SaveOrderBar
+          disabled={activeGroups.length === 0}
+          savedAt={savedAt}
+          restaurantMissing={!restaurant.trim()}
+          onSave={saveOrdered}
+        />
       </div>
     </div>
   );
@@ -1203,6 +1244,496 @@ function GroupRow({ group, menuItems, names, onNamesChange, onRemove, onCopy, on
   );
 }
 
+
+// =====================================================================
+// SHARED: history of saved orders (for the Statistika tab)
+// =====================================================================
+const todayKey = () => {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+};
+const fmtDay = (day) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day || "");
+  return m ? `${parseInt(m[3], 10)}. ${parseInt(m[2], 10)}. ${m[1]}` : day || "";
+};
+const fmtClock = (iso) => {
+  try {
+    return new Date(iso).toLocaleTimeString("sl-SI", { hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+};
+const normKey = (s) => (s || "").trim().toLowerCase();
+const NO_NAME = "(brez imena)";
+
+function useHistory() {
+  const DB_PATH = "state/history";
+  const [entries, setEntries] = useState([]);
+  const [ready, setReady] = useState(false);
+  const dbRef = useRef(null);
+  const lastRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsub = null;
+    (async () => {
+      const api = window.claude;
+      let db = null;
+      try {
+        db = api && api.use ? await api.use("db") : null;
+      } catch {
+        db = null;
+      }
+      if (cancelled) return;
+      if (!db) {
+        setReady(true);
+        return;
+      }
+      dbRef.current = db;
+      unsub = db.doc(DB_PATH).onSnapshot(
+        (snap) => {
+          if (cancelled) return;
+          if (snap.exists) {
+            const data = snap.data() || {};
+            const json = JSON.stringify({ entries: data.entries || [] });
+            if (json !== lastRef.current) {
+              lastRef.current = json;
+              if (Array.isArray(data.entries)) setEntries(data.entries);
+            }
+          }
+          setReady(true);
+        },
+        () => setReady(true)
+      );
+    })();
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !dbRef.current) return;
+    const json = JSON.stringify({ entries });
+    if (json === lastRef.current) return;
+    const t = setTimeout(() => {
+      lastRef.current = json;
+      dbRef.current.doc(DB_PATH).set({ entries }).catch(() => {});
+    }, 400);
+    return () => clearTimeout(t);
+  }, [entries, ready]);
+
+  // saves a new entry, or updates the one with the same id (keeps its day)
+  const saveEntry = (entry) =>
+    setEntries((prev) => {
+      const i = prev.findIndex((e) => e.id === entry.id);
+      if (i < 0) return [...prev, entry];
+      const old = prev[i];
+      const next = [...prev];
+      next[i] = { ...entry, day: old.day, createdAt: old.createdAt };
+      return next;
+    });
+  const removeEntry = (id) => setEntries((prev) => prev.filter((e) => e.id !== id));
+  const importEntries = (list) =>
+    setEntries((prev) => {
+      const have = new Set(prev.map((e) => e.id));
+      return [...prev, ...list.filter((e) => e && e.id && !have.has(e.id))];
+    });
+  return { entries, saveEntry, removeEntry, importEntries };
+}
+
+// Pure statistics over saved entries (optionally for one restaurant).
+function computeStats(entries, restaurantFilter) {
+  const list = restaurantFilter
+    ? entries.filter((e) => normKey(e.restaurant) === normKey(restaurantFilter))
+    : entries;
+
+  const byRestaurant = {};
+  const byPerson = {};
+  const dishes = {};
+  const byMonth = {};
+  let total = 0;
+  let personSlots = 0;
+  let personSum = 0;
+
+  list.forEach((e) => {
+    total += Number(e.total) || 0;
+    const rKey = normKey(e.restaurant) || "—";
+    const r = (byRestaurant[rKey] = byRestaurant[rKey] || { name: (e.restaurant || "").trim() || "Neznana", count: 0, total: 0 });
+    r.count += 1;
+    r.total += Number(e.total) || 0;
+
+    const mKey = (e.day || "").slice(0, 7);
+    if (mKey) {
+      const m = (byMonth[mKey] = byMonth[mKey] || { key: mKey, count: 0, total: 0 });
+      m.count += 1;
+      m.total += Number(e.total) || 0;
+    }
+
+    (e.people || []).forEach((pp) => {
+      const amount = Number(pp.amount) || 0;
+      personSlots += 1;
+      personSum += amount;
+      (pp.items || []).forEach((it) => {
+        const k = normKey(it);
+        if (!k) return;
+        const d = (dishes[k] = dishes[k] || { name: it, count: 0 });
+        d.count += 1;
+      });
+      const nk = normKey(pp.name);
+      if (!nk) return;
+      const p = (byPerson[nk] = byPerson[nk] || { name: pp.name.trim(), orders: 0, total: 0, items: {}, last: "", names: {} });
+      p.orders += 1;
+      p.total += amount;
+      p.names[pp.name.trim()] = (p.names[pp.name.trim()] || 0) + 1;
+      if ((e.day || "") > p.last) p.last = e.day || "";
+      (pp.items || []).forEach((it) => {
+        const k = normKey(it);
+        if (!k) return;
+        p.items[k] = p.items[k] || { name: it, count: 0 };
+        p.items[k].count += 1;
+      });
+    });
+  });
+
+  const byCount = (a, b) => b.count - a.count || b.total - a.total;
+  const people = Object.values(byPerson)
+    .map((p) => {
+      const top = Object.values(p.items).sort((a, b) => b.count - a.count)[0];
+      const bestName = Object.entries(p.names).sort((a, b) => b[1] - a[1])[0][0];
+      return { name: bestName, orders: p.orders, total: p.total, avg: p.total / p.orders, favorite: top ? top.name : "", last: p.last };
+    })
+    .sort((a, b) => b.orders - a.orders || b.total - a.total || a.name.localeCompare(b.name, "sl"));
+
+  return {
+    count: list.length,
+    total,
+    avgOrder: list.length ? total / list.length : 0,
+    avgPerson: personSlots ? personSum / personSlots : 0,
+    peopleCount: people.length,
+    restaurants: Object.values(byRestaurant).sort(byCount),
+    people,
+    dishes: Object.values(dishes).sort(byCount),
+    months: Object.values(byMonth).sort((a, b) => (a.key < b.key ? -1 : 1)),
+    list: [...list].sort((a, b) => ((b.day || "") + (b.createdAt || "")).localeCompare((a.day || "") + (a.createdAt || ""))),
+  };
+}
+
+function RestaurantField({ value, onChange, restaurants, placeholder }) {
+  const listId = "restaurants-list";
+  return (
+    <section className="card" style={{ padding: 18, marginTop: 20 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+        <span style={{ fontSize: 18 }}>🍽️</span>
+        <h2 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 }}>Restavracija</h2>
+      </div>
+      <input
+        type="text"
+        list={listId}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder || "Kje naročamo? npr. Pizzeria Julči"}
+        style={{ maxWidth: 420 }}
+      />
+      <datalist id={listId}>
+        {(restaurants || []).map((r) => (
+          <option key={r} value={r} />
+        ))}
+      </datalist>
+    </section>
+  );
+}
+
+function SaveOrderBar({ disabled, savedAt, restaurantMissing, onSave }) {
+  return (
+    <section className="card" style={{ padding: 18, marginTop: 18, display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+      <button
+        onClick={onSave}
+        disabled={disabled}
+        style={{
+          display: "flex", alignItems: "center", gap: 8, background: savedAt ? "#4C7A52" : "#C1442B", color: "#fff", border: "none",
+          borderRadius: 11, padding: "11px 20px", fontSize: 15, fontWeight: 800, opacity: disabled ? 0.5 : 1,
+          cursor: disabled ? "not-allowed" : "pointer",
+        }}
+      >
+        <Check size={16} /> {savedAt ? "Posodobi naročeno" : "Naročeno"}
+      </button>
+      <div style={{ fontSize: 12.5, color: "#8A7A5F", flex: "1 1 220px", minWidth: 0 }}>
+        {savedAt
+          ? `Statistika dneva je shranjena (ob ${fmtClock(savedAt)}). Ponovni klik jo posodobi.`
+          : "Shrani statistiko današnjega naročila: kdo je naročil, kaj, kje in koliko."}
+        {restaurantMissing && !savedAt && <div style={{ color: "#9A3B22", fontWeight: 600 }}>Restavracija ni vpisana — shranilo se bo kot »Neznana«.</div>}
+      </div>
+    </section>
+  );
+}
+
+function StatCard({ label, value, sub }) {
+  return (
+    <div style={{ flex: "1 1 150px", minWidth: 0, background: "#FFFCF5", border: "1px solid #EADFC7", borderRadius: 14, padding: "12px 14px" }}>
+      <div style={{ fontSize: 11.5, color: "#8A7A5F", fontWeight: 700, textTransform: "uppercase", letterSpacing: ".04em" }}>{label}</div>
+      <div style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 24, fontWeight: 800, color: "#2B2420", lineHeight: 1.25 }}>{value}</div>
+      {sub && <div style={{ fontSize: 12, color: "#8A7A5F" }}>{sub}</div>}
+    </div>
+  );
+}
+
+function BarRow({ label, value, max, right }) {
+  const pct = max > 0 ? Math.max(3, Math.round((value / max) * 100)) : 0;
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "3px 0" }}>
+      <div style={{ flex: "0 0 38%", minWidth: 0, fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={label}>
+        {label}
+      </div>
+      <div style={{ flex: 1, minWidth: 0, background: "#F3E8D2", borderRadius: 6, height: 14 }}>
+        <div style={{ width: pct + "%", height: "100%", background: "#C1442B", borderRadius: 6 }} />
+      </div>
+      <div style={{ flex: "0 0 auto", fontSize: 12.5, color: "#6B5B3E", fontWeight: 600, minWidth: 56, textAlign: "right" }}>{right}</div>
+    </div>
+  );
+}
+
+function StatsTab({ entries, removeEntry, importEntries }) {
+  const [filter, setFilter] = useState("");
+  const [openId, setOpenId] = useState(null);
+  const [confirmId, setConfirmId] = useState(null);
+  const [msg, setMsg] = useState("");
+  const fileRef = useRef(null);
+
+  const allRestaurants = Array.from(
+    new Map(entries.map((e) => [normKey(e.restaurant), (e.restaurant || "").trim() || "Neznana"])).values()
+  ).sort((a, b) => a.localeCompare(b, "sl"));
+  const st = computeStats(entries, filter === "Neznana" ? "" : filter);
+  const heading = { fontFamily: "'Baloo 2',sans-serif", fontSize: 17, margin: 0 };
+  const monthLabel = (key) => {
+    const [y, m] = key.split("-");
+    try {
+      return new Date(Number(y), Number(m) - 1, 1).toLocaleDateString("sl-SI", { month: "short", year: "2-digit" });
+    } catch {
+      return key;
+    }
+  };
+
+  const askDelete = (id) => {
+    if (confirmId !== id) {
+      setConfirmId(id);
+      setTimeout(() => setConfirmId((c) => (c === id ? null : c)), 3000);
+      return;
+    }
+    removeEntry(id);
+    setConfirmId(null);
+  };
+
+  const exportJson = () => {
+    try {
+      const blob = new Blob([JSON.stringify({ entries }, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `narocila-statistika-${todayKey()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setMsg("Izvoženo.");
+    } catch {
+      setMsg("Izvoz ni uspel v tem brskalniku.");
+    }
+  };
+  const onImport = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      const list = Array.isArray(data) ? data : data.entries;
+      if (!Array.isArray(list)) throw new Error("bad");
+      importEntries(list);
+      setMsg(`Uvoženo (${list.length} zapisov, že obstoječi so preskočeni).`);
+    } catch {
+      setMsg("Datoteke ni bilo mogoče prebrati.");
+    }
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
+  const maxDish = st.dishes.length ? st.dishes[0].count : 0;
+  const maxMonth = st.months.reduce((m, x) => Math.max(m, x.total), 0);
+  const maxRest = st.restaurants.length ? st.restaurants[0].count : 0;
+
+  return (
+    <div style={{ minHeight: "100%", background: "#FBF2E3", color: "#2B2420", fontFamily: "'Work Sans', system-ui, sans-serif", padding: "28px 16px 60px" }}>
+      <div style={{ maxWidth: 880, margin: "0 auto" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}>
+          <div style={{ width: 44, height: 44, borderRadius: 12, background: "#C1442B", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, fontSize: 22 }}>
+            📊
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <h1 style={{ fontFamily: "'Baloo 2',sans-serif", fontSize: 26, fontWeight: 800, margin: 0 }}>Statistika</h1>
+            <p style={{ margin: "2px 0 0", fontSize: 13.5, color: "#8A7A5F" }}>
+              Pregled vseh shranjenih naročil — nastane s klikom na »Naročeno« v zavihkih Wolt in Julči.
+            </p>
+          </div>
+        </div>
+
+        {entries.length === 0 ? (
+          <section className="card" style={{ padding: 22, marginTop: 20, textAlign: "center", color: "#8A7A5F" }}>
+            <div style={{ fontSize: 34 }}>📭</div>
+            <p style={{ margin: "6px 0 0", fontSize: 14 }}>
+              Še ni shranjenih naročil. Ko naročilo oddaš, klikni <b>Naročeno</b> na dnu zavihka in tu se pojavi statistika.
+            </p>
+            <label style={{ display: "inline-block", marginTop: 12, fontSize: 13, fontWeight: 600, color: "#6B5B3E", cursor: "pointer", textDecoration: "underline" }}>
+              Uvozi iz datoteke
+              <input ref={fileRef} type="file" accept="application/json,.json" onChange={onImport} style={{ display: "none" }} />
+            </label>
+            {msg && <div style={{ fontSize: 12.5, marginTop: 6 }}>{msg}</div>}
+          </section>
+        ) : (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 20 }}>
+              <label style={{ fontSize: 12.5, fontWeight: 700, color: "#6B5B3E" }}>Restavracija</label>
+              <select value={filter} onChange={(e) => setFilter(e.target.value)} style={{ minWidth: 0, maxWidth: "100%" }}>
+                <option value="">Vse</option>
+                {allRestaurants.map((r) => (
+                  <option key={r} value={r}>
+                    {r}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 14 }}>
+              <StatCard label="Naročil" value={st.count} sub={`${st.peopleCount} različnih oseb`} />
+              <StatCard label="Skupaj porabljeno" value={fmtEUR(st.total)} sub={`povprečno ${fmtEUR(st.avgOrder)} / naročilo`} />
+              <StatCard label="Povprečno na osebo" value={fmtEUR(st.avgPerson)} sub="na posamezno naročilo" />
+            </div>
+
+            <section className="card" style={{ padding: 18, marginTop: 18 }}>
+              <h2 style={{ ...heading, marginBottom: 8 }}>Po restavracijah</h2>
+              {st.restaurants.map((r) => (
+                <BarRow key={r.name} label={r.name} value={r.count} max={maxRest} right={`${r.count}× · ${fmtEUR(r.total)}`} />
+              ))}
+            </section>
+
+            {st.months.length > 0 && (
+              <section className="card" style={{ padding: 18, marginTop: 18 }}>
+                <h2 style={{ ...heading, marginBottom: 8 }}>Poraba po mesecih</h2>
+                {st.months.map((m) => (
+                  <BarRow key={m.key} label={monthLabel(m.key)} value={m.total} max={maxMonth} right={`${fmtEUR(m.total)} · ${m.count}×`} />
+                ))}
+              </section>
+            )}
+
+            <section className="card" style={{ padding: 18, marginTop: 18 }}>
+              <h2 style={{ ...heading, marginBottom: 8 }}>Najpogosteje naročeno</h2>
+              {st.dishes.slice(0, 10).map((d) => (
+                <BarRow key={d.name} label={d.name} value={d.count} max={maxDish} right={`${d.count}×`} />
+              ))}
+              {st.dishes.length === 0 && <p style={{ ...{ fontSize: 13, color: "#8A7A5F" }, margin: 0 }}>Ni podatkov o jedeh.</p>}
+            </section>
+
+            <section className="card" style={{ padding: 18, marginTop: 18 }}>
+              <h2 style={{ ...heading, marginBottom: 8 }}>Po osebah</h2>
+              <div style={{ overflowX: "auto" }}>
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Oseba</th>
+                      <th>Naročil</th>
+                      <th>Skupaj</th>
+                      <th>Povpr.</th>
+                      <th>Najpogosteje</th>
+                      <th>Nazadnje</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {st.people.map((p) => (
+                      <tr key={p.name} style={{ borderTop: "1px solid #EFE4CC" }}>
+                        <td style={{ fontWeight: 700 }}>{p.name}</td>
+                        <td>{p.orders}×</td>
+                        <td style={{ whiteSpace: "nowrap" }}>{fmtEUR(p.total)}</td>
+                        <td style={{ whiteSpace: "nowrap" }}>{fmtEUR(p.avg)}</td>
+                        <td style={{ fontSize: 13 }}>{p.favorite}</td>
+                        <td style={{ fontSize: 12.5, color: "#8A7A5F", whiteSpace: "nowrap" }}>{fmtDay(p.last)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="card" style={{ padding: 18, marginTop: 18 }}>
+              <h2 style={{ ...heading, marginBottom: 8 }}>Zgodovina naročil</h2>
+              <div style={{ display: "flex", flexDirection: "column" }}>
+                {st.list.map((e) => (
+                  <div key={e.id} style={{ borderTop: "1px solid #EFE4CC", padding: "8px 0" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <button
+                        onClick={() => setOpenId(openId === e.id ? null : e.id)}
+                        style={{ display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", padding: 0, flex: "1 1 240px", minWidth: 0, textAlign: "left", color: "#2B2420" }}
+                      >
+                        {openId === e.id ? <ChevronDown size={15} color="#8A7A5F" /> : <ChevronRight size={15} color="#8A7A5F" />}
+                        <span style={{ fontWeight: 700 }}>{fmtDay(e.day)}</span>
+                        <span style={{ color: "#6B5B3E", fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {(e.restaurant || "").trim() || "Neznana"} · {(e.people || []).length} {(e.people || []).length === 1 ? "oseba" : "oseb"}
+                        </span>
+                      </button>
+                      <span style={{ fontWeight: 800, color: "#C1442B", whiteSpace: "nowrap" }}>{fmtEUR(e.total)}</span>
+                      <button
+                        onClick={() => askDelete(e.id)}
+                        style={{
+                          background: confirmId === e.id ? "#F3D6C8" : "none", border: confirmId === e.id ? "1px solid #C1442B" : "1px solid transparent",
+                          borderRadius: 8, padding: "3px 8px", fontSize: 12.5, fontWeight: 600, color: "#B0503A",
+                        }}
+                      >
+                        {confirmId === e.id ? "Res izbriši?" : <Trash2 size={14} />}
+                      </button>
+                    </div>
+                    {openId === e.id && (
+                      <div style={{ margin: "8px 0 2px 21px", fontSize: 13 }}>
+                        {(e.people || []).map((pp, i) => (
+                          <div key={i} style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "2px 0" }}>
+                            <span style={{ minWidth: 0 }}>
+                              <b>{pp.name || NO_NAME}</b>
+                              <span style={{ color: "#8A7A5F" }}> — {(pp.items || []).join(", ")}</span>
+                            </span>
+                            <span style={{ whiteSpace: "nowrap", fontWeight: 600 }}>{fmtEUR(pp.amount)}</span>
+                          </div>
+                        ))}
+                        <div style={{ color: "#8A7A5F", fontSize: 12, marginTop: 4 }}>
+                          {e.source === "julci" ? "Julči" : "Wolt"} · dostava {fmtEUR(e.delivery)}
+                          {e.discount > 0 ? ` · popust ${fmtEUR(e.discount)}` : ""}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginTop: 12 }}>
+                <button
+                  onClick={exportJson}
+                  style={{ background: "#F3E8D2", border: "1px solid #E3D6B8", borderRadius: 9, padding: "7px 12px", fontSize: 13, fontWeight: 600, color: "#6B5B3E" }}
+                >
+                  Izvozi varnostno kopijo (JSON)
+                </button>
+                <label
+                  style={{ background: "#F3E8D2", border: "1px solid #E3D6B8", borderRadius: 9, padding: "7px 12px", fontSize: 13, fontWeight: 600, color: "#6B5B3E", cursor: "pointer" }}
+                >
+                  Uvozi
+                  <input ref={fileRef} type="file" accept="application/json,.json" onChange={onImport} style={{ display: "none" }} />
+                </label>
+                {msg && <span style={{ fontSize: 12.5, color: "#6B5B3E" }}>{msg}</span>}
+              </div>
+              <p style={{ fontSize: 11.5, color: "#8A7A5F", margin: "8px 0 0" }}>
+                Podatki so shranjeni samo v tem brskalniku — priporočam občasno varnostno kopijo.
+              </p>
+            </section>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // =====================================================================
 // JULČI TAB — static menu, half-pizza-per-person ordering
 // =====================================================================
@@ -1320,7 +1851,7 @@ function computeJulci(orders, coupons, menu, extras = JULCI_EXTRAS) {
     const extrasCost = mine.reduce((t, id) => t + exById[id].price, 0);
     const exact = (o.whole ? m.price : m.price / 2) + extrasCost + sharedExtra;
     return {
-      id: o.id, name: o.name, flavorName: o.whole ? m.name + " (cela)" : m.name, extraNames: mine.map((id) => exById[id].name), extrasCost,
+      id: o.id, name: o.name, baseName: m.name, whole: !!o.whole, flavorName: o.whole ? m.name + " (cela)" : m.name, extraNames: mine.map((id) => exById[id].name), extrasCost,
       exact, pay: Math.max(0, ceil25(exact)),
     };
   });
@@ -1359,7 +1890,7 @@ async function copyTextToClipboard(text) {
   }
 }
 
-function JulciTab() {
+function JulciTab({ onSave, restaurants }) {
   const [orders, setOrders] = useState([{ id: uid(), name: "", flavor: "" }]);
   const [coupons, setCoupons] = useState(0);
   const [paid, setPaid] = useState({});
@@ -1367,6 +1898,9 @@ function JulciTab() {
   const [copyFallback, setCopyFallback] = useState(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const [restaurant, setRestaurant] = useState("Julči");
+  const [savedId, setSavedId] = useState(null);
+  const [savedAt, setSavedAt] = useState(null);
 
   // ---- persistence (db capability), separate document from the Wolt tab ----
   const DB_PATH = "state/julci";
@@ -1408,6 +1942,9 @@ function JulciTab() {
               lastSyncedRef.current = json;
               if (Array.isArray(data.orders) && data.orders.length) setOrders(data.orders);
               if (typeof data.coupons !== "undefined") setCoupons(data.coupons);
+              if (typeof data.restaurant === "string") setRestaurant(data.restaurant);
+              setSavedId(data.savedId || null);
+              setSavedAt(data.savedAt || null);
               if (data.paid && typeof data.paid === "object") setPaid(data.paid);
             }
           }
@@ -1428,7 +1965,7 @@ function JulciTab() {
 
   useEffect(() => {
     if (!hydrated || !dbRef.current) return;
-    const payload = { orders, coupons: Math.max(0, Math.floor(parseNum(coupons))), paid };
+    const payload = { orders, coupons: Math.max(0, Math.floor(parseNum(coupons))), paid, restaurant, savedId, savedAt };
     const json = JSON.stringify(payload);
     if (json === lastSyncedRef.current) return;
     const t = setTimeout(() => {
@@ -1436,7 +1973,7 @@ function JulciTab() {
       dbRef.current.doc(DB_PATH).set(payload).catch(() => setDbStatus("offline"));
     }, 700);
     return () => clearTimeout(t);
-  }, [orders, coupons, paid, hydrated]);
+  }, [orders, coupons, paid, restaurant, savedId, savedAt, hydrated]);
 
   // ---- editing ----
   const addOrder = () => setOrders((o) => [...o, { id: uid(), name: "", flavor: "" }]);
@@ -1473,6 +2010,8 @@ function JulciTab() {
     setCoupons(0);
     setPaid({});
     setConfirmClear(false);
+    setSavedId(null);
+    setSavedAt(null);
   };
   const togglePaid = (id) => setPaid((p) => ({ ...p, [id]: !p[id] }));
 
@@ -1480,6 +2019,23 @@ function JulciTab() {
   const calc = computeJulci(orders, parseNum(coupons), JULCI_MENU);
   const labelFor = (p) => (p.name && p.name.trim()) || "(brez imena)";
   const paidCount = calc.people.filter((p) => paid[p.id]).length;
+
+  const saveOrdered = () => {
+    const id = savedId || uid();
+    const now = new Date().toISOString();
+    onSave({
+      id, source: "julci", restaurant: restaurant.trim(), day: todayKey(), createdAt: now,
+      total: calc.total, delivery: calc.delivery, discount: calc.discount,
+      people: calc.people.map((p) => ({
+        name: (p.name || "").trim(),
+        items: [p.baseName, ...p.extraNames],
+        amount: p.pay,
+        whole: p.whole,
+      })),
+    });
+    setSavedId(id);
+    setSavedAt(now);
+  };
 
   const buildSummaryText = () =>
     calc.people.map((p) => `${labelFor(p)} — ${p.flavorName}${p.extraNames.length ? " + " + p.extraNames.join(", ") : ""}: ${fmtEUR(p.pay)}`).join("\n");
@@ -1536,6 +2092,8 @@ function JulciTab() {
             </p>
           </div>
         </div>
+
+        <RestaurantField value={restaurant} onChange={setRestaurant} restaurants={restaurants} />
 
         {/* ORDERS */}
         <section className="card" style={{ padding: 18, marginTop: 20 }}>
@@ -1954,6 +2512,13 @@ function JulciTab() {
           )}
         </section>
 
+        <SaveOrderBar
+          disabled={calc.n === 0}
+          savedAt={savedAt}
+          restaurantMissing={!restaurant.trim()}
+          onSave={saveOrdered}
+        />
+
         {/* STATIC MENU REFERENCE */}
         <section className="card" style={{ padding: 18, marginTop: 18 }}>
           <button
@@ -1989,7 +2554,7 @@ function JulciTab() {
 }
 
 function TabBar({ tab, onChange }) {
-  const tabs = [["wolt", "Wolt"], ["julci", "Julči"]];
+  const tabs = [["wolt", "Wolt"], ["julci", "Julči"], ["stats", "Statistika"]];
   return (
     <div style={{ padding: "16px 16px 0", background: "#FBF2E3" }}>
       <div style={{ maxWidth: 880, margin: "0 auto" }}>
@@ -2022,7 +2587,8 @@ function TabBar({ tab, onChange }) {
 function App() {
   const [tab, setTab] = useState(() => {
     try {
-      return localStorage.getItem("narocilo-tab") === "julci" ? "julci" : "wolt";
+      const t = localStorage.getItem("narocilo-tab");
+      return t === "julci" || t === "stats" ? t : "wolt";
     } catch {
       return "wolt";
     }
@@ -2034,14 +2600,21 @@ function App() {
     } catch {}
   };
   // Both tabs stay mounted (just hidden) so switching never loses typed input.
+  const history = useHistory();
+  const restaurants = Array.from(
+    new Set(history.entries.map((e) => (e.restaurant || "").trim()).filter(Boolean).concat(["Julči"]))
+  ).sort((a, b) => a.localeCompare(b, "sl"));
   return (
     <div style={{ minHeight: "100%", background: "#FBF2E3" }}>
       <TabBar tab={tab} onChange={choose} />
       <div style={{ display: tab === "wolt" ? "block" : "none" }}>
-        <WoltTab />
+        <WoltTab onSave={history.saveEntry} restaurants={restaurants} />
       </div>
       <div style={{ display: tab === "julci" ? "block" : "none" }}>
-        <JulciTab />
+        <JulciTab onSave={history.saveEntry} restaurants={restaurants} />
+      </div>
+      <div style={{ display: tab === "stats" ? "block" : "none" }}>
+        <StatsTab entries={history.entries} removeEntry={history.removeEntry} importEntries={history.importEntries} />
       </div>
     </div>
   );
